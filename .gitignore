@@ -56,3 +56,6 @@ backend/cache_footystats/
 *.pkl
 *.pem
 *.key
+
+# Instantanea privada que instala el build de Render Free
+/.alegia-inferencia/

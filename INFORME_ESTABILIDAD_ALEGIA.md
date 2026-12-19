@@ -62,9 +62,9 @@ La compilación y sus huellas están en el árbol de trabajo de integración. Gi
 
 **Hostinger.** Usa el artefacto tras aceptar el backend. Ejecuta `python despliegue/hostinger/verificar_dist.py`, respalda el sitio vigente y transfiere el contenido de `dist`, incluido `.htaccess`, a `public_html` en una ventana autorizada. Comprueba HTTPS, CSP, cabeceras y reescrituras SPA del servidor real. El paquete usa `https://api.alegia.site`. Si se confirma otro origen, por ejemplo el servicio `https://alegia.onrender.com`, recompila con `ALEGIA_API_ORIGEN_PRODUCCION` y el origen público de Supabase, genera el manifiesto correspondiente y repite las pruebas.
 
-**Render.** El servicio existente debe seguir con Auto-Deploy apagado. El perfil comprobado localmente exige un disco real en `/var/data`. Render Free ofrece 512 MB y 0,1 CPU, suspende por inactividad y carece de disco persistente. Puede servir una demo compatible con estado efímero, pero el arranque de este proyecto exige el montaje y el ciclo necesita persistencia y continuidad. Un servicio existente con disco compatible u otro alojamiento con almacenamiento duradero permitiría mantener el comportamiento actual. Externalizar SQLite y modelos requeriría un proyecto de arquitectura separado. No se cambió el plan, el arranque ni la arquitectura. [Render Free](https://render.com/docs/free) · [Planes de cómputo](https://render.com/docs/compute-plans) · [Discos](https://render.com/docs/disks)
+**Perfil persistente de Render.** El servicio existente debe seguir con Auto-Deploy apagado. El perfil persistente exige un disco real en `/var/data`. Render Free ofrece 512 MB y 0,1 CPU, suspende por inactividad y carece de disco persistente. Puede servir una demo compatible con estado efímero, pero el arranque de este proyecto exige el montaje y el ciclo necesita persistencia y continuidad. Un servicio existente con disco compatible u otro alojamiento con almacenamiento duradero permitiría mantener el comportamiento actual. Externalizar SQLite y modelos requeriría un proyecto de arquitectura separado. No se cambió el plan, el arranque ni la arquitectura. [Render Free](https://render.com/docs/free) · [Planes de cómputo](https://render.com/docs/compute-plans) · [Discos](https://render.com/docs/disks)
 
-Tras autorizar y resolver la persistencia, usa `PYTHON_VERSION=3.12.16`, el origen admitido en `ALEGIA_HOST_API`, `CORS_ORIGINS=https://alegia.site`, `ALEGIA_RENDER_DISCO=/var/data`, `ALEGIA_CICLO_AUTOARRANQUE=0` y `/health`. Ejecuta desde la raíz:
+Para el perfil persistente, tras autorizar y resolver la persistencia, usa `PYTHON_VERSION=3.12.16`, el origen admitido en `ALEGIA_HOST_API`, `CORS_ORIGINS=https://alegia.site`, `ALEGIA_RENDER_DISCO=/var/data`, `ALEGIA_CICLO_AUTOARRANQUE=0` y `/health`. Ejecuta desde la raíz:
 
 ```bash
 python -m pip install -c backend/requirements-verificado.txt -r backend/requirements-render.txt && python -m pip check && python -c "import sklearn, xgboost, lightgbm, catboost"
@@ -78,4 +78,43 @@ Pendientes de producción: persistencia en Render, procedencia de las tres sombr
 
 ## Publicación Git
 
-La base revisada de main es `3126b7a`. El estado remoto final, el commit de entrega y el enlace del PR se registrarán tras comprobar GitHub.
+La rama [integracion-alegia-produccion](https://github.com/Airthon18/alegia/tree/integracion-alegia-produccion) se publicó con el commit `9445c5428f803ddc922a903d13b58f58695af8b4`. El [Pull Request #2](https://github.com/Airthon18/alegia/pull/2) se integró sin conflictos, sin reglas activas para la rama y sin verificaciones CI configuradas para esos commits. Las pruebas locales figuran arriba. GitHub confirmó que `main` apunta a `e6a863d189e58eba02ecf74d610f2b18a9ef5e7c` y que su árbol `f7ac786a26685890f8f244980faa2bac1a31c292` coincide con el del commit auditado. La verificación posterior al merge se registró en la copia local de este informe. No se ejecutaron despliegues ni migraciones.
+
+## Perfil de solo inferencia para Render Free
+
+La revisión `f1bb1d58586113f59b1d46c8682152cfb58e70c6` importaba `model` desde FastAPI y reajustaba Poisson y HistGradientBoosting con el CSV durante la importación. En la versión actual se cargan modelos entrenados y aprobados. El arranque persistente anterior sigue disponible. Render Free usa ahora un perfil explícito de solo inferencia: recupera el paquete privado durante el build, comprueba su SHA-256 y las huellas de cada activo, e inicia FastAPI con una predicción de comprobación. Ninguna solicitud puede iniciar el ciclo ni promover, restaurar o entrenar modelos en ese perfil.
+
+La instalación acepta una descarga HTTPS directa, sin redirecciones, con una huella configurada por separado. El ZIP incluye únicamente los manifiestos y modelos activos aprobados. Quedan fuera bases SQLite, tokens, datos de usuarios, cachés de proveedores, versiones en sombra y archivos de entrenamiento. El build extrae la instantánea en `.alegia-inferencia/`, fuera de Git. Al reiniciar se vuelve a usar la instantánea del mismo build. El directorio temporal solo aloja cachés y límites de la instancia, que se reinician con el proceso. La medición prospectiva y el archivo de pronósticos previos siguen en la computadora. Render tampoco escribe una copia descartable de esos registros. El historial personal que ya usa Supabase conserva su mecanismo de almacenamiento.
+
+### Configuración de Render
+
+Mantén Auto-Deploy apagado. Los valores se aplican en una ventana autorizada.
+
+| Ajuste | Valor |
+| --- | --- |
+| Root Directory | Vacío, para ejecutar desde la raíz |
+| Build Command | `python -m pip install -c backend/requirements-verificado.txt -r backend/requirements-render.txt && python -m pip check && python -B backend/paquete_inferencia.py instalar && python -B backend/arrancar_render.py --verificar` |
+| Start Command | `python -B backend/arrancar_render.py` |
+| Health Check Path | `/health` |
+| `PYTHON_VERSION` | `3.12.16` |
+| `ALEGIA_RENDER_MODO` | `inferencia` |
+| `ALEGIA_HOST_API` | `alegia.onrender.com` |
+| `CORS_ORIGINS` | `https://alegia.site` |
+| `ALEGIA_CICLO_AUTOARRANQUE` | `0` |
+| `ALEGIA_MODELOS_URL` | URL HTTPS privada del ZIP, con descarga directa y vigencia durante el build. Guárdala como secreto en Render. |
+| `ALEGIA_MODELOS_SHA256` | `619514843012e568c756e8f2ba975ebd943a2e5762d48cd1b0afe2e2b6ab9f17` para el ZIP comprobado de esta entrega. Usa la huella recién exportada si cambia el archivo. |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` | Valores actuales del proyecto que registra la sesión y su historial. |
+| `FOOTYSTATS_API_KEY` | Clave existente para calendario y partidos de las competiciones; el análisis por equipos de LaLiga no la requiere. |
+| `API_FOOTBALL_KEY` | Clave existente, opcional para marcadores y pronósticos en vivo confirmados. |
+
+Deja `PORT` y `RENDER_EXTERNAL_HOSTNAME` a Render. Este perfil no requiere `ALEGIA_RENDER_DISCO`. La URL privada aún debe configurarse desde un almacenamiento de confianza; no se publicó el ZIP en GitHub, Hostinger ni Supabase. Render Free conserva sus límites de suspensión, CPU, memoria y tráfico. [Documentación de Render Free](https://render.com/docs/free)
+
+Exporta nuevas versiones desde una copia local verificada. `--modelos` debe apuntar al directorio que escribe el entrenamiento local. Si las altas aprobadas se registran en una ruta distinta de la predeterminada, indícala con `--registro`.
+
+```powershell
+python -B backend/paquete_inferencia.py exportar --modelos backend/modelos_locales --salida modelos-inferencia.zip
+```
+
+La prueba local produjo `%TEMP%\alegia-render-free-6c0378105c984600b4bb7d811c25b50f.zip`, 2 983 877 bytes, con 38 modelos de competición y el modelo general. Pasaron 134 pruebas de backend, incluidas cinco comprobaciones del paquete que cubren aprobación, alteración, huella, rutas y aislamiento. FastAPI arrancó por TCP, cargó los 39 artefactos y devolvió un pronóstico de LaLiga con autenticación simulada. También se comprobaron GET y HEAD de `/health`, CORS, Host, el bloqueo de entrenamiento y la exclusión de SQLite histórico. Pasaron TypeScript, ESLint y el verificador de los 19 archivos del frontend existente.
+
+Antes de publicar en Hostinger, verifica qué origen usa el frontend vigente. La compilación local anterior apunta a `https://api.alegia.site`. Si debe llamar directamente a `https://alegia.onrender.com`, compila una nueva entrega con `ALEGIA_API_ORIGEN_PRODUCCION=https://alegia.onrender.com` y verifica su CSP y manifiesto. La validación en Linux y las lecturas reales con las credenciales existentes se harán durante la aceptación autorizada. El CSV de LaLiga comprobado termina el 23 de abril de 2026.
