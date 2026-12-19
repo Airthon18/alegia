@@ -52,7 +52,10 @@ class Seguridad(unittest.IsolatedAsyncioTestCase):
 
     async def test_rate_limiting_por_ip_compartido_por_instancias(self):
         cliente = await self.cliente()
-        with patch.dict("os.environ",{"ALEGIA_LIMITE_IP":"2,20,4"}):
+        with (
+            patch.dict("os.environ", {"ALEGIA_LIMITE_IP": "2,20,4"}),
+            patch.object(app.reloj, "asegurar", new_callable=AsyncMock),
+        ):
             self.assertEqual((await cliente.get("/api/reloj")).status_code,200)
             self.assertEqual((await cliente.get("/api/reloj")).status_code,200)
             r = await cliente.get("/api/reloj",headers={"X-Forwarded-For":"203.0.113.8"})
