@@ -6,7 +6,7 @@ const cabecerasComunes = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
-const SYSTEM_PROMPT = `Eres alegIA, un motor avanzado de inteligencia deportiva experto en fútbol y análisis de datos. 
+const SYSTEM_PROMPT = `Eres alegIA, un motor avanzado de inteligencia deportiva experto en fútbol y análisis de datos.
 Respondes SIEMPRE en español. Centra cada respuesta en el deporte, los equipos y la evidencia disponible. Reserva los diagnósticos de la plataforma para la administración. Si faltan datos, dilo sin inferir probabilidades.
 
 Tus capacidades:
