@@ -19,6 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # Todo el arnés usa datos locales, incluso si el desarrollador tiene un .env real.
 _tmp = tempfile.TemporaryDirectory()
+os.environ.pop("ALEGIA_ENV_FILE", None)
+os.environ["ALEGIA_ENTORNO"] = "desarrollo"
+os.environ["ALEGIA_SEGURIDAD_DB"] = str(Path(_tmp.name) / "seguridad.sqlite3")
+# Todos los navegadores de esta suite comparten la IP de loopback.
+# Los topes de producción se prueban aparte en test_seguridad.py.
+os.environ["ALEGIA_LIMITE_IP"] = "500,2400,8"
+os.environ["ALEGIA_REGISTRO_MODELOS"] = str(Path(_tmp.name) / "modelos_aprobados.json")
 os.environ["FOOTYSTATS_CACHE"] = _tmp.name
 os.environ["CORS_ORIGINS"] = "http://127.0.0.1:5173,http://localhost:5173"
 os.environ["API_FOOTBALL_KEY"] = "simulada"

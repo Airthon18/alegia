@@ -826,4 +826,6 @@ if __name__ == "__main__":
     # Para desarrollo con recarga automática usa:  python -m uvicorn app:app --reload --port 8001
     import uvicorn
 
+import utils.transport
+import utils.session
     uvicorn.run(app, host=os.environ.get("API_HOST", "127.0.0.1"), port=int(os.environ.get("API_PORT", 8001)))
