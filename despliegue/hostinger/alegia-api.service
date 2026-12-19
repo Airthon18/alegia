@@ -1,0 +1,26 @@
+[Unit]
+Description=API de alegIA
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alegia
+Group=www-data
+WorkingDirectory=/opt/alegia
+EnvironmentFile=/etc/alegia/backend.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=alegia
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/opt/alegia/.venv/bin/python -m uvicorn app:app --app-dir backend --uds /run/alegia/api.sock --proxy-headers --forwarded-allow-ips=* --limit-concurrency 40 --no-access-log
+Restart=on-failure
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/alegia /run/alegia
+
+[Install]
+WantedBy=multi-user.target

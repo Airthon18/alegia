@@ -59,7 +59,7 @@ def _visible(estado: str, inicio: int, ahora: float) -> bool:
     return ahora - inicio <= FINALIZADOS_VISIBLES_S  # finalizado, suspendido, cancelado, aplazado
 
 
-def _mapa_ligas(ligas: list[dict]) -> dict[int, dict]:
+def mapa_ligas(ligas: list[dict]) -> dict[int, dict]:
     """id de temporada -> {pais, nombre}. El competition_id de todays-matches es el id de temporada de league-list."""
     return {t["id"]: {"pais": l["pais"], "nombre": l["nombre"]} for l in ligas for t in l["temporadas"]}
 
@@ -102,7 +102,7 @@ async def en_vivo(ahora: float | None = None, obtener_dia=None, obtener_ligas=No
 
     aviso_reloj = reloj.aviso()  # va aparte: un reloj desviado no es una cobertura parcial de los partidos
     try:
-        mapa = _mapa_ligas(await obtener_ligas())
+        mapa = mapa_ligas(await obtener_ligas())
     except footystats.FootyStatsError as e:
         mapa = {}
         avisos.append(f"No se pudieron obtener los nombres de las competiciones: {e.mensaje}")
@@ -166,8 +166,10 @@ async def en_vivo(ahora: float | None = None, obtener_dia=None, obtener_ligas=No
         partidos.append(
             {
                 "id": m["id"],
-                "local": m["hn"],
-                "visitante": m["an"],
+                "local": m["hn"] or "Local por definir",
+                "visitante": m["an"] or "Visitante por definir",
+                "escudo_local": m.get("escudo_local"),
+                "escudo_visitante": m.get("escudo_visitante"),
                 "inicio_unix": m["t"],
                 "dia_peru": dia_lima(m["t"]),
                 "estado": est["estado"],
@@ -187,6 +189,8 @@ async def en_vivo(ahora: float | None = None, obtener_dia=None, obtener_ligas=No
         ULTIMO[m["id"]] = {**partidos[-1], "comp": m["comp"]}
     if any(p["liga"] is None for p in partidos) and mapa:
         avisos.append("Hay partidos de competiciones que no figuran en tu lista actual; se muestran como «Otras competiciones».")
+    for id_anterior in set(ULTIMO) - {p["id"] for p in partidos}:
+        ULTIMO.pop(id_anterior, None)
     partidos.sort(key=lambda p: (p["inicio_unix"], p["id"]))
     return {
         "consultado_unix": int(min(c["consultado"] for c in cuerpos)),

@@ -1,0 +1,30 @@
+# Activar cuando existan los certificados del dominio api.alegia.site.
+upstream alegia_fastapi {
+    server unix:/run/alegia/api.sock;
+}
+
+server {
+    listen 80;
+    server_name api.alegia.site;
+    return 308 https://api.alegia.site$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name api.alegia.site;
+
+    ssl_certificate /etc/letsencrypt/live/api.alegia.site/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/api.alegia.site/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    client_max_body_size 32k;
+    client_body_timeout 10s;
+
+    location / {
+        proxy_pass http://alegia_fastapi;
+        proxy_set_header Host api.alegia.site;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 120s;
+    }
+}

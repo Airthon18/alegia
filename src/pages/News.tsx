@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ExternalLink, Newspaper, RefreshCw, Search } from "lucide-react";
 
-// Misma URL del backend que usa Predicción (VITE_API_URL en el .env).
-const API: string =
-  (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_URL ?? "http://127.0.0.1:8001";
+import { publico } from "@/lib/api";
 
 interface Noticia {
   titulo: string;
@@ -136,32 +134,21 @@ export default function News() {
 
   const cargar = useCallback(() => {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 60_000); // el servidor gratuito puede tardar en despertar
     setCargando(true);
     setError(false);
-    fetch(`${API}/noticias`, { signal: ctrl.signal })
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json() as Promise<RespuestaNoticias>;
-      })
+    publico<RespuestaNoticias>("/noticias",ctrl.signal,60000)
       .then((j) => {
         if (j.error || !Array.isArray(j.noticias)) throw new Error(j.error ?? "respuesta inválida");
         setDatos(j);
       })
-      .catch(() => setError(true))
-      .finally(() => {
-        clearTimeout(timer);
-        setCargando(false);
-      });
-    return () => {
-      clearTimeout(timer);
-      ctrl.abort();
-    };
+      .catch(() => { if (!ctrl.signal.aborted) setError(true); })
+      .finally(() => { if (!ctrl.signal.aborted) setCargando(false); });
+    return () => ctrl.abort();
   }, []);
 
   useEffect(() => cargar(), [cargar]);
 
-  const noticias = datos?.noticias ?? [];
+  const noticias = useMemo(() => datos?.noticias ?? [], [datos]);
 
   // Etiquetas más frecuentes (equipos, jugadores...), sin la genérica "Primera División"
   const etiquetas = useMemo(() => {

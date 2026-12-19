@@ -1,0 +1,25 @@
+[Unit]
+Description=Ciclo periódico de pronósticos de alegIA
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alegia
+Group=www-data
+WorkingDirectory=/opt/alegia
+EnvironmentFile=/etc/alegia/backend.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+ExecStart=/opt/alegia/.venv/bin/python backend/ciclo_predictivo.py --periodico
+ExecStop=/opt/alegia/.venv/bin/python backend/ciclo_predictivo.py --detener --esperar-parada 890
+Restart=on-failure
+TimeoutStopSec=900
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/alegia
+
+[Install]
+WantedBy=multi-user.target

@@ -34,12 +34,15 @@ export interface PartidoVivo {
   nota: string | null;
   marcador: Marcador;
   competicion_id: number | null;
+  escudo_local?: string | null;
+  escudo_visitante?: string | null;
   liga: { pais: string; nombre: string } | null;
   jornada?: number | null;
   consultado_unix: number; // cuándo se le preguntó a la fuente
-  estado_desde_unix: number; // desde cuándo se ve este estado
-  pronostico_previo: boolean;
+  estado_desde_unix?: number; // desde cuándo se ve este estado
+  pronostico_previo?: boolean;
   // Datos de la fuente en vivo (API-Football) cuando el partido está emparejado
+  senal_directa?: boolean;
   fuente?: "API-Football" | "FootyStats";
   fase?: string | null; // 1T, descanso, 2T, prorroga, pausa_prorroga, penales, final, tras_prorroga, tras_penales
   minuto_extra?: number | null;
@@ -58,7 +61,6 @@ export interface FuenteVivo {
   consultado_unix?: number;
   proxima_unix?: number;
   intervalo_s?: number;
-  cuota?: { dia_limite: number | null; dia_restantes: number | null } | null;
   vinculados?: number;
   ambiguos?: number;
   sin_par_en_tus_ligas?: number;
@@ -229,8 +231,10 @@ export function textoFase(p: PartidoVivo): string | null {
 }
 
 /** ¿Se puede pedir la predicción en vivo? Solo con marcador confirmado por la fuente en vivo y el partido en juego. */
+export const senalDirecta = (p: PartidoVivo) => p.senal_directa ?? p.fuente === "API-Football";
+
 export const admitePrediccionEnVivo = (p: PartidoVivo) =>
-  p.fuente === "API-Football" && p.marcador?.estado === "confirmado" && ESTADOS_EN_VIVO.includes(p.estado);
+  senalDirecta(p) && p.marcador?.estado === "confirmado" && ESTADOS_EN_VIVO.includes(p.estado);
 
 /** Firma de los datos confirmados: si cambia (gol, corrección, minuto, fase), la predicción en vivo se recalcula. */
 export const firmaVivo = (p: PartidoVivo) => `${p.estado}|${p.fase}|${p.minuto}|${p.minuto_extra}|${p.marcador?.local}-${p.marcador?.visitante}`;

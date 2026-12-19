@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import email.utils
 import logging
+import asyncio
 import time
 
 import httpx
@@ -80,17 +81,26 @@ def texto_desfase(d: float) -> str:
     return f"{cuerpo} {'adelantado' if d > 0 else 'atrasado'}"
 
 
+_candado = asyncio.Lock()
+_ultimo_intento = float("-inf")
+
+
 async def asegurar() -> None:
     """Mide el reloj si no hay medición reciente (una petición HEAD sin clave, no cuenta contra la cuota de la API)."""
     if hay_referencia() and hora_local() - _medicion["tomada_local"] < VIGENCIA_MEDICION_S:
         return
-    try:
-        async with httpx.AsyncClient(timeout=10) as c:
-            antes = hora_local()
-            r = await c.head(URL_REFERENCIA)
-            registrar(r.headers.get("date"), antes, hora_local(), "FootyStats (HEAD)")
-    except httpx.HTTPError as e:
-        log.warning("No se pudo medir el reloj de referencia (%s)", type(e).__name__)
+    global _ultimo_intento
+    async with _candado:
+        if time.monotonic() - _ultimo_intento < 60:
+            return
+        _ultimo_intento = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=5) as c:
+                antes = hora_local()
+                r = await c.head(URL_REFERENCIA)
+                registrar(r.headers.get("date"), antes, hora_local(), "FootyStats (HEAD)")
+        except httpx.HTTPError as e:
+            log.warning("No se pudo medir el reloj de referencia (%s)", type(e).__name__)
 
 
 def aviso() -> str | None:

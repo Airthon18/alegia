@@ -1,0 +1,5 @@
+# Runtime CPU de Render. Mantiene la versión del módulo xgboost usado por los artefactos.
+-r requirements.txt
+lightgbm
+catboost
+xgboost-cpu==3.4.1

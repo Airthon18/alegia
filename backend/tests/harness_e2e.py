@@ -9,11 +9,29 @@ referencia y no el reloj local. Los escenarios se cambian con GET /__escenario/{
 Los equipos y marcadores son los de las capturas del usuario y solo existen aquí.
 """
 import email.utils
+import os
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# Todo el arnés usa datos locales, incluso si el desarrollador tiene un .env real.
+_tmp = tempfile.TemporaryDirectory()
+os.environ.pop("ALEGIA_ENV_FILE", None)
+os.environ["ALEGIA_ENTORNO"] = "desarrollo"
+os.environ["ALEGIA_SEGURIDAD_DB"] = str(Path(_tmp.name) / "seguridad.sqlite3")
+# Todos los navegadores de esta suite comparten la IP de loopback.
+# Los topes de producción se prueban aparte en test_seguridad.py.
+os.environ["ALEGIA_LIMITE_IP"] = "500,2400,8"
+os.environ["ALEGIA_REGISTRO_MODELOS"] = str(Path(_tmp.name) / "modelos_aprobados.json")
+os.environ["FOOTYSTATS_CACHE"] = _tmp.name
+os.environ["CORS_ORIGINS"] = "http://127.0.0.1:5173,http://localhost:5173"
+os.environ["API_FOOTBALL_KEY"] = "simulada"
+os.environ["SUPABASE_SERVICE_KEY"] = ""
+os.environ["SUPABASE_URL"] = ""
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 import app as app_mod  # noqa: E402
 import footystats  # noqa: E402
@@ -45,6 +63,25 @@ def partido(id_, comp, local, visita, inicio, status="incomplete", goles=(0, 0),
 def escenario():
     n = ESTADO["escenario"]
     sydney = partido(8597530, A_LEAGUE, "Western Sydney Wanderers", "Adelaide United", SYDNEY)
+    if n in ("agenda", "agenda_final"):
+        return [
+            partido(11, 151, "Sporting Cristal", "Melgar", lima(19, 13, 30), "inprogress", (2, 1), {"minute": 68}),
+            partido(12, 151, "Alianza Lima", "Universitario", lima(19, 17, 30)),
+            partido(13, 151, "Cienciano", "Sport Huancayo", lima(19, 20)),
+            partido(14, LA_LIGA, "Real Sociedad", "Valencia", lima(19, 14, 30), "halftime", (0, 0)),
+            partido(15, LA_LIGA, "Barcelona", "Athletic Club", lima(19, 15, 45)),
+            partido(16, LA_LIGA, "Sevilla", "Real Betis", lima(19, 18)),
+            partido(17, 161, "River Plate", "Estudiantes", lima(19, 19)),
+            partido(18, 161, "Boca Juniors", "Talleres", lima(19, 21, 30)),
+            partido(19, 171, "Palmeiras", "Flamengo", lima(19, 19, 30)),
+            partido(20, 181, "Arsenal", "Chelsea", lima(19, 19, 45)),
+            partido(21, 151, "Sport Boys", "ADT", lima(19, 22)),
+            partido(22, 151, "Cusco FC", "Alianza Atlético", lima(20, 16)),
+            partido(23, LA_LIGA, "Atlético de Madrid", "Real Madrid", lima(20, 15), "complete" if n == "agenda_final" else "incomplete", (2, 0)),
+            partido(24, 161, "Vélez Sarsfield", "Lanús", lima(20, 18)),
+            partido(25, 161, "Independiente", "Racing Club", lima(18, 20), "complete", (1, 2)),
+            partido(26, 171, "Santos", "Grêmio", lima(18, 21), "complete", (2, 2)),
+        ]
     if n == "capturas":  # 23:35 del jueves en Lima
         return [sydney, partido(8749311, MLS, "Seattle Sounders", "Real Salt Lake", SEATTLE)]
     if n == "seattle_en_vivo":  # respuesta que confirma 1-0 al minuto 60
@@ -67,7 +104,11 @@ def ligas_json():
     def liga(pais, nombre, sid):
         return {"country": pais, "name": f"{pais} {nombre}", "league_name": None, "season": [{"id": sid, "year": 2026}]}
 
-    return [liga("Australia", "A-League", A_LEAGUE), liga("USA", "MLS", MLS), liga("Spain", "La Liga", LA_LIGA)]
+    espana = liga("Spain", "La Liga", LA_LIGA)
+    espana["season"].append({"id": 17198, "year": 2025})
+    return [liga("Australia", "A-League", A_LEAGUE), liga("USA", "MLS", MLS), espana,
+            liga("Peru", "Liga 1", 151), liga("Argentina", "Liga Profesional", 161),
+            liga("Brazil", "Brasileirão", 171), liga("England", "Premier League", 181)]
 
 
 async def _get_falso(endpoint, **params):
@@ -95,7 +136,10 @@ reloj.asegurar = _asegurar_falso
 @app_mod.app.get("/__escenario/{nombre}")
 async def cambiar(nombre: str, real: float | None = None, reiniciar: bool = False):
     ESTADO["escenario"] = nombre
-    ESTADO["real"] = real if real is not None else (lima(19, 23, 35) if nombre == "capturas" else lima(19, 23, 0))
+    hora = lima(19, 15, 5) if nombre.startswith("agenda") else lima(19, 23, 35) if nombre == "capturas" else lima(19, 23)
+    ESTADO["real"] = real if real is not None else hora
+    await _asegurar_falso()
+    en_vivo.ULTIMO.clear()
     footystats._cache_dia.clear()
     if reiniciar:
         marcadores.reiniciar()
@@ -103,7 +147,6 @@ async def cambiar(nombre: str, real: float | None = None, reiniciar: bool = Fals
 
 
 # ───────── API-Football simulada + historial sintético (todo es simulación, nada viene de proveedores reales) ─────────
-import os  # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -131,6 +174,12 @@ def fx(goles, corto, elapsed, extra=None, **kw):
 
 def fixtures_af():
     n = AF["escenario"]
+    if n == "peru":
+        partido = fx((2, 1), "2H", 68)
+        partido["fixture"].update(id=222, timestamp=int(lima(19, 13, 30)))
+        partido["league"].update(id=281, name="Liga 1", country="Peru", round="Clausura - 8")
+        partido["teams"] = {"home": {"id": 10, "name": "Sporting Cristal"}, "away": {"id": 11, "name": "Melgar"}}
+        return [partido]
     if n == "seattle_76":
         return [fx((1, 1), "2H", 76)]
     if n == "seattle_79":
@@ -177,6 +226,30 @@ _objetivo = {"id": 8749311, "h": 100, "a": 101, "hn": "Seattle Sounders", "an": 
 
 
 async def _previa(season_id, match_id, detalle=False):
+    if ESTADO["escenario"].startswith("agenda"):
+        partido_elegido = next((m for m in escenario() if m["id"] == match_id and m["competition_id"] == season_id), None)
+        if not partido_elegido:
+            return None
+        if match_id == 22:
+            return {"estado": "historial_insuficiente", "mensaje": "Historial insuficiente para este partido",
+                    "detalle": ["Cusco FC tiene 4 partidos previos en esta competición (mínimo 8)."]}
+        p = partido_elegido
+        resumen = {
+            "estado": "ok", "partido": {"id": match_id, "local": p["home_name"], "visitante": p["away_name"], "liga": "España · La Liga"},
+            "resultado_1x2": {"local": 0.3463, "empate": 0.2653, "visitante": 0.3884},
+            "goles_esperados": {"local": 1.31, "visitante": 1.54},
+            "mas_2_5": {"si": 0.541, "no": 0.459}, "ambos_marcan": {"si": 0.593, "no": 0.407},
+            "historial": {"partidos": 732, "temporadas": ["2025", "2026"], "desde": "2025-01-11", "hasta": "2026-11-18",
+                          "partidos_local": 70, "partidos_visitante": 71, "desactualizado": False},
+            "modelo": {"variante": "xg"},
+            "calidad": {"estado": "medida", "n_historial": 732, "partidos_entrenamiento": 585, "partidos_prueba": 147,
+                        "prueba_desde": "2026-05-10", "prueba_hasta": "2026-11-18",
+                        "mercados": {"resultado_1x2": {"veredicto": "similar_a_referencia", "logloss_modelo": 1.03, "logloss_referencia": 1.04}}},
+        }
+        if detalle:
+            resumen["mercados"] = prediccion_fs._mercados_goles(prediccion_fs._matriz(np.array([1.31]), np.array([1.54]))[0])
+            resumen["cuotas"] = prediccion_fs._bloque_cuotas({"1": 2.78, "x": 3.4, "2": 2.5})
+        return resumen
     return {"estado": "ok", "partido": {"id": match_id, "local": "Seattle Sounders", "visitante": "Real Salt Lake"}, "goles_esperados": {"local": 1.6, "visitante": 1.1},
             "resultado_1x2": {"local": 0.48, "empate": 0.27, "visitante": 0.25}, "mas_2_5": {"si": 0.52, "no": 0.48}, "ambos_marcan": {"si": 0.55, "no": 0.45}}
 
@@ -188,6 +261,39 @@ async def _contexto(season_id, match_id):
 prediccion_fs.predecir_partido = _previa
 prediccion_fs._contexto = _contexto
 pronosticos_previos.obtener = lambda match_id: None  # el pronóstico previo sale de _previa
+
+
+async def _usuario_local(authorization):
+    if authorization == "Bearer sesion-de-prueba":
+        return {"id": "prueba", "email": None}
+    return None
+
+
+async def _chat(mensaje):
+    return "Respuesta local"
+
+
+app_mod.db.usuario_desde_token = _usuario_local
+app_mod.conversar_general = _chat
+
+
+async def _historial_vacio(*args):
+    return []
+
+
+async def _sin_escrituras(*args, **kwargs):
+    return True
+
+
+async def _debate(res, texto):
+    return {"modo": "libre", "datos_matematicos": {},
+            "debate_agentes": {"conclusion_comentarista": "Análisis local", "analisis_tactico": "Prueba táctica"}}
+
+
+app_mod.db.listar_predicciones = _historial_vacio
+app_mod.db.guardar_consulta = _sin_escrituras
+app_mod.db.guardar_prediccion = _sin_escrituras
+app_mod.debatir_prediccion = _debate
 
 
 if __name__ == "__main__":

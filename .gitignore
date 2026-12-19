@@ -1,4 +1,6 @@
 # Logs
+/backend/modelos_locales/
+/.venv/
 logs
 *.log
 npm-debug.log*
@@ -13,6 +15,7 @@ dist-ssr
 *.local
 
 # Editor directories and files
+.vscode/*
 !.vscode/extensions.json
 .idea
 .DS_Store
@@ -22,6 +25,9 @@ dist-ssr
 *.sln
 *.sw?
 
+.env
+.env.*
+!.env.example
 backend/.env
 alegia-web.zip
 node_modules
@@ -31,8 +37,22 @@ __pycache__/
 
 backend/cache_footystats/
 
-branch_structure.json
-temp_auto_push.bat
-temp_interactive_push.bat
-config.bat
+# Estado local, respaldos y scripts auxiliares de Git
+/branch_structure.json
+/temp_auto_push.bat
+/temp_interactive_push.bat
+/config.bat
 *.zip
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.joblib
+*.pkl
+*.pem
+*.key

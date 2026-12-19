@@ -1,0 +1,6 @@
+# Dependencias opcionales para evaluar los candidatos avanzados.
+-r requirements.txt
+xgboost
+lightgbm
+catboost
+# Instala tensorflow-cpu aparte para LSTM y GRU.

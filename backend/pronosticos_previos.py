@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 
 import footystats
 import reloj
@@ -37,8 +36,12 @@ def guardar(match_id: int, season_id: int, inicio_unix: int, respuesta: dict, de
     with _lock:
         datos = _leer()
         previo = datos.get(str(match_id), {})
-        previo.update({"match_id": match_id, "season_id": season_id, "inicio_unix": inicio_unix, "guardado_unix": int(ahora)})
-        previo["detalle" if detalle else "resumen"] = respuesta
+        clave = "detalle" if detalle else "resumen"
+        if clave in previo:
+            return False
+        if not previo:
+            previo.update({"match_id": match_id, "season_id": season_id, "inicio_unix": inicio_unix, "guardado_unix": int(ahora)})
+        previo[clave] = respuesta
         datos[str(match_id)] = previo
         footystats.CACHE_DIR.mkdir(parents=True, exist_ok=True)
         tmp = _ruta().with_suffix(".tmp")

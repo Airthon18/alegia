@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 import httpx
+import proteccion
 
 log = logging.getLogger("cristiano")
 
@@ -216,25 +217,45 @@ def extraer_lambdas_del_debate(textos: list[str], marcador_consenso: str = "") -
 #  BÚSQUEDA WEB (SerpApi) con caché
 # ═════════════════════════════════════════════
 
-_cache_busqueda: dict[str, str] = {}
+_cache_busqueda: dict[str,tuple[float,str]] = {}
+_busquedas: dict[str,asyncio.Task] = {}
 
 
 async def ejecutar_busqueda(client: httpx.AsyncClient, query: str) -> str:
     query = (query or "").strip()
     if not query:
         return "Consulta vacía."
-    if query in _cache_busqueda:
-        return _cache_busqueda[query]
+    from time import monotonic
+    query = query[:400]
+    previo = _cache_busqueda.get(query)
+    if previo and previo[0]>monotonic():
+        return previo[1]
+    tarea = _busquedas.get(query)
+    if tarea is None:
+        tarea = asyncio.create_task(_buscar(client,query))
+        _busquedas[query] = tarea
+        def terminar(t):
+            _busquedas.pop(query,None)
+            if not t.cancelled() and t.exception() is None and t.result():
+                _cache_busqueda.pop(query,None)
+                if len(_cache_busqueda)>=256:
+                    _cache_busqueda.pop(next(iter(_cache_busqueda)))
+                _cache_busqueda[query] = (monotonic()+600,t.result())
+        tarea.add_done_callback(terminar)
+    return await tarea
 
+
+async def _buscar(client, query):
     key = os.environ.get("SERPAPI_KEY")
     if not key:
         return "Búsqueda no disponible (falta SERPAPI_KEY)."
     try:
-        r = await client.get(
-            "https://serpapi.com/search",
-            params={"q": query, "api_key": key, "hl": "es", "num": 8, "tbs": "qdr:m"},
-            timeout=12.0,
-        )
+        async with proteccion.proveedor("serpapi"):
+            r = await client.get(
+                "https://serpapi.com/search",
+                params={"q": query, "api_key": key, "hl": "es", "num": 8, "tbs": "qdr:m"},
+                timeout=12.0,
+            )
         r.raise_for_status()
         resultados = r.json().get("organic_results", [])[:5]
         if not resultados:
@@ -242,11 +263,12 @@ async def ejecutar_busqueda(client: httpx.AsyncClient, query: str) -> str:
         out = "\n".join(
             f"- [{x.get('date', 's/f')}] {x.get('title', '')}: {x.get('snippet', '')}" for x in resultados
         )
-        _cache_busqueda[query] = out
         return out
-    except Exception as e:
-        log.warning("Búsqueda fallida (%s): %s", query, e)
-        return f"Error en búsqueda: {e}"
+    except proteccion.Limite:
+        raise
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError) as e:
+        log.warning("Búsqueda fallida (%s)", type(e).__name__)
+        return "No fue posible consultar la búsqueda web."
 
 
 # ═════════════════════════════════════════════
@@ -281,7 +303,7 @@ async def _chat_once(
     last_err: Exception | None = None
     for intento in range(retries):
         try:
-            async with prov.sem:
+            async with proteccion.proveedor("ia-proveedor",prov.name), prov.sem:
                 r = await client.post(prov.url, headers=headers, json=payload, timeout=timeout)
             if r.status_code == 429 or r.status_code >= 500:
                 try:
@@ -650,7 +672,7 @@ async def debatir_prediccion(datos_partido: dict, texto_usuario: str) -> dict:
         if isinstance(debate.get("noticias_clave"), list):
             debate["noticias_clave"] = " | ".join(map(str, debate["noticias_clave"]))
     except Exception as e:
-        log.error("JSON del moderador inválido: %s", e)
+        log.error("JSON del moderador inválido (%s)", type(e).__name__)
         sin_resp = "Este agente no pudo responder (revisa las claves de API en el servidor)."
         debate = {
             "analisis_estadistico": r3_est or r1_est or sin_resp,
@@ -672,42 +694,10 @@ async def debatir_prediccion(datos_partido: dict, texto_usuario: str) -> dict:
 
     # ── Cálculo matemático final ─────────────────────────────────────────
     if es_libre:
-        lam_l = _a_float(debate.get("goles_esperados_local"))
-        lam_v = _a_float(debate.get("goles_esperados_visitante"))
-        if lam_l and lam_v and lam_l <= 6 and lam_v <= 6:
-            lam_l, lam_v, fuente = _clamp(lam_l), _clamp(lam_v), "moderador"
-        else:
-            lam_l, lam_v, fuente = extraer_lambdas_con_fuente(
-                [r1_est, r1_tac, r1_bet, r2_est, r2_tac, r2_bet, r3_est, r3_tac, r3_bet],
-                debate.get("marcador_consenso", ""),
-            )
-
-        dist = calcular_distribucion_poisson(lam_l, lam_v)
         nom_l, nom_v = nombres_equipos(texto_usuario)
-        datos_mat = {
-            "equipo_local": nom_l,
-            "equipo_visitante": nom_v,
-            "prob_local": dist["prob_local"],
-            "prob_empate": dist["prob_empate"],
-            "prob_visitante": dist["prob_visitante"],
-            "goles_esperados": {"local": lam_l, "visitante": lam_v, "total": round(lam_l + lam_v, 2)},
-            "marcador_probable": dist["marcador_probable"],
-            "top_marcadores": dist["top_marcadores"],
-            "recomendacion": debate.get("apuesta_recomendada", "N/A"),
-            "ambos_marcan": dist["prob_btts"],
-            "over_2_5": dist["prob_over_2_5"],
-            # En modo libre NO hay modelo entrenado, así que no se inventan métricas de precisión
-            # (antes se enviaban 0.54 y 0.49 fijos). El frontend las oculta cuando son null.
-            "accuracy_modelo": None,
-            "f1_modelo": None,
-            # De dónde salen los goles esperados: "moderador" / "agentes" / "marcador" / "por_defecto".
-            # Con "por_defecto" los agentes no respondieron y las cifras NO son una predicción.
-            "fuente_goles": fuente,
-            "estimacion_fiable": fuente != "por_defecto",
-        }
-        debate["marcador_consenso"] = dist["marcador_probable"]
-        debate["goles_esperados_local"] = lam_l
-        debate["goles_esperados_visitante"] = lam_v
+        datos_mat = {"equipo_local": nom_l, "equipo_visitante": nom_v, "estimacion_fiable": False}
+        for clave in ("marcador_consenso", "goles_esperados_local", "goles_esperados_visitante", "apuesta_recomendada", "confianza"):
+            debate.pop(clave, None)
     else:
         datos_mat = datos_partido
 
