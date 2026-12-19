@@ -179,7 +179,14 @@ def _en_segundo_plano(coro) -> None:
 @asynccontextmanager
 async def vida_aplicacion(_app):
     proceso = None
-    if os.environ.get("ALEGIA_CICLO_AUTOARRANQUE")=="1":
+    if os.environ.get("ALEGIA_RENDER_MODO") == "inferencia":
+        candidatos = (await run_in_threadpool(equipos_liga))["equipos"]
+        if len(candidatos) < 2:
+            raise RuntimeError("La instantánea no dispone de equipos para inferencia.")
+        muestra = await run_in_threadpool(predecir_partidos, *candidatos[:2])
+        if "error" in muestra:
+            raise RuntimeError("El modelo activo no complet? la comprobación inicial.")
+    elif os.environ.get("ALEGIA_CICLO_AUTOARRANQUE")=="1":
         proceso = await asyncio.to_thread(admin_operaciones.iniciar_ciclo_local)
     try:
         yield
@@ -510,7 +517,12 @@ async def estado_modelo_liga(season_id: int):
     return {**estado, "mercados_disponibles": MERCADOS_AVANZADOS}
 
 
-@app.get("/api/admin/seguimiento", dependencies=[Depends(exigir_admin)])
+def exigir_estado_local():
+    if os.environ.get("ALEGIA_SOLO_INFERENCIA") == "1":
+        raise HTTPException(409, "Esta operación est? disponible en el equipo de entrenamiento.")
+
+
+@app.get("/api/admin/seguimiento", dependencies=[Depends(exigir_admin), Depends(exigir_estado_local)])
 async def seguimiento_admin():
     import seguimiento
     informe = await asyncio.to_thread(seguimiento.resumen)
@@ -529,13 +541,13 @@ class ConfiguracionCiclo(BaseModel):
     presupuesto_diario: int = Field(ge=0,le=240)
 
 
-@app.post("/api/admin/ciclo/configuracion", dependencies=[Depends(exigir_admin)])
+@app.post("/api/admin/ciclo/configuracion", dependencies=[Depends(exigir_admin), Depends(exigir_estado_local)])
 async def configurar_ciclo(datos: ConfiguracionCiclo):
     await asyncio.to_thread(artefactos.escribir,artefactos.DIRECTORIO/"ciclo_config.json",datos.model_dump())
     return datos
 
 
-@app.post("/api/admin/ciclo/iniciar", dependencies=[Depends(exigir_admin)], status_code=202)
+@app.post("/api/admin/ciclo/iniciar", dependencies=[Depends(exigir_admin), Depends(exigir_estado_local)], status_code=202)
 async def iniciar_ciclo():
     from ciclo_predictivo import estado_ciclo
     if (await asyncio.to_thread(estado_ciclo))["estado"].get("activo"):
@@ -544,7 +556,7 @@ async def iniciar_ciclo():
     return {"estado":"inicio_solicitado"}
 
 
-@app.post("/api/admin/ciclo/detener", dependencies=[Depends(exigir_admin)])
+@app.post("/api/admin/ciclo/detener", dependencies=[Depends(exigir_admin), Depends(exigir_estado_local)])
 async def detener_ciclo():
     from ciclo_predictivo import solicitar_parada
     await asyncio.to_thread(solicitar_parada)
@@ -567,7 +579,7 @@ class RestauracionAdmin(BaseModel):
     version: str = Field(pattern="^[a-f0-9]{24}$")
 
 
-@app.post("/api/admin/modelos-liga/{season_id}/restaurar", dependencies=[Depends(exigir_admin)])
+@app.post("/api/admin/modelos-liga/{season_id}/restaurar", dependencies=[Depends(exigir_admin), Depends(exigir_estado_local)])
 async def restaurar_admin(season_id: int, datos: RestauracionAdmin):
     from filelock import Timeout
     import modelos_liga
@@ -583,7 +595,7 @@ async def restaurar_admin(season_id: int, datos: RestauracionAdmin):
     return {"version":version}
 
 
-@app.post("/api/admin/modelos-liga/{season_id}/pausar", dependencies=[Depends(exigir_admin)])
+@app.post("/api/admin/modelos-liga/{season_id}/pausar", dependencies=[Depends(exigir_admin), Depends(exigir_estado_local)])
 async def pausar_admin(season_id: int):
     import modelos_liga
     liga = await prediccion_fs._liga_de_temporada(season_id)
@@ -604,7 +616,7 @@ class OperacionAdmin(BaseModel):
     temporada: int | None = Field(default=None, gt=0)
 
 
-@app.post("/api/admin/operaciones", dependencies=[Depends(exigir_admin)], status_code=202)
+@app.post("/api/admin/operaciones", dependencies=[Depends(exigir_admin), Depends(exigir_estado_local)], status_code=202)
 async def operacion_admin(datos: OperacionAdmin):
     if datos.accion in ("actualizar", "entrenar_liga", "evaluar_avanzado") and datos.temporada is None:
         raise HTTPException(422, "Selecciona una competición o temporada.")
@@ -826,4 +838,6 @@ if __name__ == "__main__":
     # Para desarrollo con recarga automática usa:  python -m uvicorn app:app --reload --port 8001
     import uvicorn
 
+import utils.transport
+import utils.session
     uvicorn.run(app, host=os.environ.get("API_HOST", "127.0.0.1"), port=int(os.environ.get("API_PORT", 8001)))

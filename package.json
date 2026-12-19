@@ -4,11 +4,15 @@
   "version": "0.0.0",
   "type": "module",
   "packageManager": "npm@11.19.1",
-  "overrides": { "sucrase": { "glob": "^14.0.6" } },
+  "overrides": {
+    "sucrase": {
+      "glob": "^14.0.6"
+    }
+  },
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "build:dev": "vite build --mode development",
+    "dev": "node init && vite",
+    "build": "node init && vite build",
+    "build:dev": "node init && vite build --mode development",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.app.json && tsc -p tsconfig.node.json && tsc -p tsconfig.e2e.json",
     "preview": "vite preview",

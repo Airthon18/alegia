@@ -16,6 +16,7 @@ referencia sencilla (frecuencias históricas de la propia liga).
 from __future__ import annotations
 
 import asyncio
+import os
 import hashlib
 import json
 import logging
@@ -919,38 +920,39 @@ async def _predecir_partido(season_id: int, match_id: int, detalle: bool = False
         "recomendaciones_habilitadas": modelos_liga.diagnostico(meta)["recomendaciones"],
         "calidad": validacion,
     }
-    # Antes del inicio, se guarda lo que se mostró para poder abrirlo luego como "Pronóstico previo"
-    from seguimiento import registrar, registrar_pares_mercado
-    emitida = reloj.ahora()
-    q = objetivo.get("q_prev") or {}
-    cuotas = ({"local":q["1"],"empate":q["x"],"visitante":q["2"]}
-              if objetivo.get("q_t", float("inf")) <= emitida and all(q.get(k) for k in ("1","x","2")) else None)
-    try:
-        await asyncio.to_thread(registrar, objetivo, season_id, emitida, respuesta, cuotas)
-        for grupo,previa,nueva,p_base,p_nueva in sombras:
-            await asyncio.to_thread(registrar_pares_mercado,objetivo,emitida,params["competicion"],
-                                    grupo,previa,nueva,p_base,p_nueva)
-    except (OSError, sqlite3.Error):
-        log.warning("No se pudo conservar la predicción previa de %s", match_id)
-    if (not detalle or contexto) and objetivo["s"] == "incomplete" and emitida < objetivo["t"]:
-        from seguimiento import comparar_sombra
-        candidato = await asyncio.to_thread(modelos_liga.sombra,liga,objetivo)
-        if candidato:
-            try:
-                pron = await asyncio.to_thread(modelos_liga.predecir,candidato,hist,objetivo)
-                p_sombra = _probs_de_matriz(pron[2])[0,:3]
-                generado_sombra = reloj.ahora()
-                await asyncio.to_thread(comparar_sombra,objetivo,generado_sombra,respuesta,candidato[0]["version"],p_sombra)
-                if not respuesta["recomendaciones_habilitadas"]:
-                    frecuencia = cargado[1]["modelos"]["frecuencia"]
-                    referencia = {
-                        "modelo": {**params,"version":"frecuencia:"+version},
-                        "resultado_1x2": dict(zip(("local","empate","visitante"),map(float,frecuencia))),
-                    }
-                    await asyncio.to_thread(comparar_sombra,objetivo,generado_sombra,referencia,candidato[0]["version"],p_sombra)
-            except (ValueError, RuntimeError, ImportError, OSError, sqlite3.Error):
-                log.warning("No se pudo calcular o guardar el candidato en sombra")
-    await asyncio.to_thread(pronosticos_previos.guardar, match_id, season_id, objetivo["t"], respuesta, detalle, emitida)
+    if os.environ.get("ALEGIA_SOLO_INFERENCIA") != "1":
+        # Antes del inicio, se guarda lo que se mostró para poder abrirlo luego como "Pronóstico previo"
+        from seguimiento import registrar, registrar_pares_mercado
+        emitida = reloj.ahora()
+        q = objetivo.get("q_prev") or {}
+        cuotas = ({"local":q["1"],"empate":q["x"],"visitante":q["2"]}
+                  if objetivo.get("q_t", float("inf")) <= emitida and all(q.get(k) for k in ("1","x","2")) else None)
+        try:
+            await asyncio.to_thread(registrar, objetivo, season_id, emitida, respuesta, cuotas)
+            for grupo,previa,nueva,p_base,p_nueva in sombras:
+                await asyncio.to_thread(registrar_pares_mercado,objetivo,emitida,params["competicion"],
+                                        grupo,previa,nueva,p_base,p_nueva)
+        except (OSError, sqlite3.Error):
+            log.warning("No se pudo conservar la predicción previa de %s", match_id)
+        if (not detalle or contexto) and objetivo["s"] == "incomplete" and emitida < objetivo["t"]:
+            from seguimiento import comparar_sombra
+            candidato = await asyncio.to_thread(modelos_liga.sombra,liga,objetivo)
+            if candidato:
+                try:
+                    pron = await asyncio.to_thread(modelos_liga.predecir,candidato,hist,objetivo)
+                    p_sombra = _probs_de_matriz(pron[2])[0,:3]
+                    generado_sombra = reloj.ahora()
+                    await asyncio.to_thread(comparar_sombra,objetivo,generado_sombra,respuesta,candidato[0]["version"],p_sombra)
+                    if not respuesta["recomendaciones_habilitadas"]:
+                        frecuencia = cargado[1]["modelos"]["frecuencia"]
+                        referencia = {
+                            "modelo": {**params,"version":"frecuencia:"+version},
+                            "resultado_1x2": dict(zip(("local","empate","visitante"),map(float,frecuencia))),
+                        }
+                        await asyncio.to_thread(comparar_sombra,objetivo,generado_sombra,referencia,candidato[0]["version"],p_sombra)
+                except (ValueError, RuntimeError, ImportError, OSError, sqlite3.Error):
+                    log.warning("No se pudo calcular o guardar el candidato en sombra")
+        await asyncio.to_thread(pronosticos_previos.guardar, match_id, season_id, objetivo["t"], respuesta, detalle, emitida)
     _predicciones[clave_cache] = (monotonic() + TTL_PREDICCIONES, respuesta)
     _predicciones.move_to_end(clave_cache)
     if len(_predicciones) > MAX_PREDICCIONES:
