@@ -16,10 +16,16 @@ referencia sencilla (frecuencias históricas de la propia liga).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
-import time
+import sqlite3
+from collections import OrderedDict
+from time import monotonic
+from types import SimpleNamespace
+
+import artefactos
 
 import numpy as np
 from scipy.stats import nbinom, poisson
@@ -29,6 +35,7 @@ import footystats
 import reloj
 import pronosticos_previos
 import vivo_modelo
+from estados_partido import dia_lima
 
 log = logging.getLogger("prediliga.prediccion_fs")
 
@@ -49,18 +56,19 @@ HIPERPARAMETROS = [(vida, alfa) for vida in (120, 365) for alfa in (0.005, 0.03,
 DEFECTO = {"variante": "goles", "vida_media_dias": 180, "alfa": 0.03}
 
 MERCADOS = ("resultado_1x2", "mas_2_5", "ambos_marcan", "mas_1_5", "mas_3_5", "doble_1x", "doble_x2", "doble_12", "marca_local", "marca_visitante")
-VERSION_VALIDACION = 3
+VERSION_VALIDACION = 6
 # Estadísticas con modelo propio (ataque/defensa por equipo). Se validan con la línea más equilibrada del historial.
 ESTADISTICAS = {"goles_1t": ("h1", "a1"), "corners": ("hc", "ac"), "tarjetas": ("hk", "ak"), "tiros": ("hs", "as"), "tiros_puerta": ("hq", "aq")}
 NOMBRE_ESTADISTICA = {"goles_1t": "goles del primer tiempo", "corners": "córners", "tarjetas": "tarjetas", "tiros": "tiros", "tiros_puerta": "tiros a puerta"}
 LINEAS_POR_ESTADISTICA = 5  # líneas validadas por estadística, centradas en la mediana de la liga
 COBERTURA_EXTRA = 0.70
-CERO_SOSPECHOSO = 0.12  # si más de este % de los partidos con tarjetas de una temporada son 0-0, esos ceros son relleno
 VIDA_EXTRA, ALFA_EXTRA = 365, 0.03
 _k = np.arange(MAX_GOLES + 1)
 _validacion_lock = asyncio.Lock()
-_ligas_cache: dict = {"t": 0.0, "ligas": []}
-LIGAS_TTL_S = 3600
+_predicciones = OrderedDict()
+_en_curso = {}
+TTL_PREDICCIONES = 180
+MAX_PREDICCIONES = 96
 
 
 # ─────────────────────────────────────────────
@@ -91,6 +99,8 @@ class Historial:
         fin = [p for p in partidos if p["s"] == "complete" and p["hg"] is not None and p["ag"] is not None and p["hg"] >= 0 and p["ag"] >= 0]
         fin.sort(key=lambda p: (p["t"], p["id"]))
         self.n = len(fin)
+        # Verifica que una validación reutilizada corresponda al mismo prefijo cronológico.
+        self.filas = fin
         self.t = np.array([p["t"] for p in fin], dtype=float)
         self.hg = np.array([p["hg"] for p in fin], dtype=float)
         self.ag = np.array([p["ag"] for p in fin], dtype=float)
@@ -109,29 +119,23 @@ class Historial:
             self.nombres[p["a"]] = p["an"]
         con_xg = ~np.isnan(self.hx) & ~np.isnan(self.ax)
         self.cobertura_xg = float(con_xg.mean()) if self.n else 0.0
-        nan = float("nan")
         self.sid = np.array([p.get("sid", 0) for p in fin])
         self.stat, self.cobertura = {}, {}
         for nombre, (kh, ka) in ESTADISTICAS.items():
-            a = np.array([p.get(kh) if p.get(kh) is not None else nan for p in fin], dtype=float)
-            b = np.array([p.get(ka) if p.get(ka) is not None else nan for p in fin], dtype=float)
-            if nombre == "tarjetas":
-                # Un 0-0 en tarjetas puede ser real (partido limpio) o relleno de la fuente. Se distingue por temporada:
-                # en las ligas que sí registran tarjetas los 0-0 son pocos (2-7 %); si son más del 12 % son relleno.
-                for sid in np.unique(self.sid):
-                    en_temp = self.sid == sid
-                    con_dato = en_temp & ~np.isnan(a) & ~np.isnan(b)
-                    ceros = con_dato & (a + b == 0)
-                    if con_dato.sum() >= 20 and ceros.sum() / con_dato.sum() > CERO_SOSPECHOSO:
-                        a[ceros], b[ceros] = nan, nan
+            pares = [footystats.tarjetas_disponibles(p) if nombre == "tarjetas" else (p.get(kh), p.get(ka)) for p in fin]
+            a, b = np.asarray(pares, dtype=float).reshape((-1, 2)).T
             self.stat[nombre] = (a, b)
             self.cobertura[nombre] = float((~np.isnan(a) & ~np.isnan(b)).mean()) if self.n else 0.0
         # probabilidades implícitas de las cuotas (sin margen): [local, empate, visitante, más de 2.5, ambos marcan]
         self.cuotas = np.array([_probs_cuotas(p.get("q")) for p in fin], dtype=float).reshape(-1, 5)
 
+    def firma(self, n: int) -> str:
+        datos = json.dumps(self.filas[:n], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(datos.encode()).hexdigest()
+
     def antes_de(self, t_ref: float) -> np.ndarray:
-        """Índices de los partidos terminados estrictamente antes de t_ref."""
-        return np.nonzero(self.t < t_ref)[0]
+        """Índices con un margen para que el partido y sus estadísticas estén cerrados."""
+        return np.nonzero(self.t < t_ref - footystats.MARGEN_PARTIDO_S)[0]
 
 
 def _filas(hist: Historial, idx: np.ndarray, local: np.ndarray, visita: np.ndarray) -> np.ndarray:
@@ -172,15 +176,16 @@ def _lambdas(modelo: PoissonRegressor, hist: Historial, local: np.ndarray, visit
     return mu[: len(local)], mu[len(local) :]
 
 
-def _matriz(lh: np.ndarray, la: np.ndarray) -> np.ndarray:
+def _matriz(lh: np.ndarray, la: np.ndarray, rho: float = DC_RHO) -> np.ndarray:
     """(n, goles local, goles visitante): Poisson + corrección Dixon-Coles de marcadores bajos."""
     ph = poisson.pmf(_k[None, :], lh[:, None])
     pa = poisson.pmf(_k[None, :], la[:, None])
     M = ph[:, :, None] * pa[:, None, :]  # M[n, goles local, goles visitante]
-    M[:, 0, 0] *= 1 - lh * la * DC_RHO
-    M[:, 0, 1] *= 1 + lh * DC_RHO
-    M[:, 1, 0] *= 1 + la * DC_RHO
-    M[:, 1, 1] *= 1 - DC_RHO
+    M[:, 0, 0] *= 1 - lh * la * rho
+    M[:, 0, 1] *= 1 + lh * rho
+    M[:, 1, 0] *= 1 + la * rho
+    M[:, 1, 1] *= 1 - rho
+    np.maximum(M, 0, out=M)
     M /= M.sum(axis=(1, 2), keepdims=True)
     return M
 
@@ -322,7 +327,12 @@ def _validar(hist: Historial) -> dict:
     """Elige variante e hiperparámetros en el bloque de validación y mide en el bloque de prueba."""
     n = hist.n
     i_val, i_test = int(n * FRAC_VALIDACION), int(n * FRAC_PRUEBA)
-    variantes = ["goles"] + (["xg"] if hist.cobertura_xg >= COBERTURA_XG else [])
+    antes_val = len(hist.antes_de(hist.t[i_val]))
+    antes_prueba = len(hist.antes_de(hist.t[i_test]))
+    if antes_val < MIN_PARTIDOS_LIGA or antes_prueba < antes_val:
+        return {"estado": "no_medida", "motivo": "No hay un bloque previo suficiente antes de la prueba."}
+    cobertura_previa = (~np.isnan(hist.hx[:i_test]) & ~np.isnan(hist.ax[:i_test])).mean()
+    variantes = ["goles"] + (["xg"] if cobertura_previa >= COBERTURA_XG else [])
 
     elegidas = {}
     for var in variantes:
@@ -331,7 +341,7 @@ def _validar(hist: Historial) -> dict:
             idx, pr, _, _ = _caminar(hist, i_val, i_test, vida, alfa, var)
             if len(idx) < 30:
                 continue
-            ref = _referencia(hist, i_val, len(idx))
+            ref = _referencia(hist, antes_val, len(idx))
             y = _resultados(hist, idx)
             # La elección usa solo los 5 mercados originales (1X2, 2.5, ambos marcan, 1.5, 3.5)
             puntaje = float(_perdidas(pr, y)[:, :5].mean(0).sum())
@@ -353,7 +363,7 @@ def _validar(hist: Historial) -> dict:
         return {"estado": "no_medida", "motivo": "No hay partidos de prueba con historial previo suficiente."}
 
     y = _resultados(hist, g["idx"])
-    ref = _referencia(hist, i_test, len(g["idx"]))
+    ref = _referencia(hist, antes_prueba, len(g["idx"]))
     perd_m, perd_r = _perdidas(g["pr"], y), _perdidas(ref, y)
     ac_m, ac_r = _aciertos(g["pr"], y).mean(0), _aciertos(ref, y).mean(0)
     m = len(g["idx"])
@@ -366,7 +376,7 @@ def _validar(hist: Historial) -> dict:
             "logloss_modelo": round(float(perd_m[:, k].mean()), 4),
             "logloss_referencia": round(float(perd_r[:, k].mean()), 4),
             "mejora": round(media, 4),
-            "error_estandar": round(error, 4),
+            "error_estandar": round(error, 4) if math.isfinite(error) else None,
             "acierto_modelo": round(float(ac_m[k]), 3),
             "acierto_referencia": round(float(ac_r[k]), 3),
             "veredicto": veredicto,
@@ -384,17 +394,30 @@ def _validar(hist: Historial) -> dict:
                 detalle[nombre]["logloss_cuotas"] = round(float((-_log(pc)).mean()), 4)
                 detalle[nombre]["logloss_modelo_mismos"] = round(float(perd_m[ok, k].mean()), 4)
     # Marcador exacto: probabilidad que el modelo daba al marcador real, frente a la frecuencia histórica de cada marcador
-    freq = _referencia_marcadores(hist, i_test)
+    freq = _referencia_marcadores(hist, antes_prueba)
     gl, gv = np.minimum(hist.hg[g["idx"]], MAX_GOLES).astype(int), np.minimum(hist.ag[g["idx"]], MAX_GOLES).astype(int)
     p_ref = freq[gl * (MAX_GOLES + 1) + gv]
     top_ref = set(np.argsort(-freq)[:3])
     acierto_ref = np.isin(gl * (MAX_GOLES + 1) + gv, list(top_ref))
     media, error, veredicto = _veredicto(_log(g["p_marc"]) - _log(p_ref), suficiente)
+    real_1x2 = np.eye(3)[y[:, 0]]
+    detalle["resultado_1x2"]["brier_modelo"] = round(float(np.square(g["pr"][:, :3] - real_1x2).sum(1).mean()), 4)
+    detalle["resultado_1x2"]["brier_referencia"] = round(float(np.square(ref[:, :3] - real_1x2).sum(1).mean()), 4)
+    calibracion = {}
+    for k, clase in enumerate(("local", "empate", "visitante")):
+        p = g["pr"][:, k]
+        baldes = np.minimum((p * 10).astype(int), 9)
+        calibracion[clase] = [
+            {"intervalo": int(b), "n": int((baldes == b).sum()),
+             "predicha": _r4(p[baldes == b].mean()), "observada": _r4(real_1x2[baldes == b, k].mean())}
+            for b in np.unique(baldes)
+        ]
+    detalle["resultado_1x2"]["calibracion"] = calibracion
     detalle["marcador_exacto"] = {
         "logloss_modelo": round(float(-_log(g["p_marc"]).mean()), 4),
         "logloss_referencia": round(float(-_log(p_ref).mean()), 4),
         "mejora": round(media, 4),
-        "error_estandar": round(error, 4),
+        "error_estandar": round(error, 4) if math.isfinite(error) else None,
         "acierto_modelo": round(float(g["top3"].mean()), 3),  # el marcador real estaba entre los 3 más probables
         "acierto_referencia": round(float(acierto_ref.mean()), 3),
         "veredicto": veredicto,
@@ -410,9 +433,9 @@ def _validar(hist: Historial) -> dict:
         "vida_media_dias": g["vida"],
         "alfa": g["alfa"],
         "partidos_prueba": m,
-        "partidos_entrenamiento": i_test,
-        "prueba_desde": time.strftime("%Y-%m-%d", time.gmtime(float(hist.t[g["idx"][0]]))),
-        "prueba_hasta": time.strftime("%Y-%m-%d", time.gmtime(float(hist.t[g["idx"][-1]]))),
+        "partidos_entrenamiento": antes_prueba,
+        "prueba_desde": _fecha(float(hist.t[g["idx"][0]])),
+        "prueba_hasta": _fecha(float(hist.t[g["idx"][-1]])),
         "mercados": detalle,
         "variantes_probadas": otras,
         "cobertura_xg": round(hist.cobertura_xg, 3),
@@ -485,7 +508,7 @@ def _validar_extra(hist: Historial) -> dict:
                 "logloss_modelo": round(float((-_log(pm)).mean()), 4),
                 "logloss_referencia": round(float((-_log(pr)).mean()), 4),
                 "mejora": round(media, 4),
-                "error_estandar": round(error, 4),
+                "error_estandar": round(error, 4) if math.isfinite(error) else None,
                 "acierto_modelo": round(float(((P[:, k] > 0.5) == (y == 1)).mean()), 3),
                 "acierto_referencia": round(float(((base > 0.5) == (y == 1)).mean()), 3),
                 "veredicto": veredicto,
@@ -506,33 +529,26 @@ def _validar_extra(hist: Historial) -> dict:
 #  PREDICCIÓN POR ID DE PARTIDO
 # ─────────────────────────────────────────────
 async def _liga_de_temporada(season_id: int) -> dict | None:
-    """Competición a la que pertenece la temporada (lista en memoria 1 h: evita 1 consulta por clic)."""
-    def buscar():
-        return next((l for l in _ligas_cache["ligas"] if any(t["id"] == season_id for t in l["temporadas"])), None)
-
-    if time.time() - _ligas_cache["t"] > LIGAS_TTL_S:
-        _ligas_cache["ligas"] = await footystats.listar_ligas()
-        _ligas_cache["t"] = time.time()
-    liga = buscar()
-    if liga is None and time.time() - _ligas_cache["t"] > 60:  # la cuenta pudo cambiar de selección
-        _ligas_cache["ligas"] = await footystats.listar_ligas()
-        _ligas_cache["t"] = time.time()
-        liga = buscar()
-    return liga
+    """Misma lista compartida por la agenda y el selector de temporadas."""
+    ligas = await footystats.ligas_cacheadas()
+    return next((l for l in ligas if any(t["id"] == season_id for t in l["temporadas"])), None)
 
 
 def _ruta_validacion(ids: list[int]):
     return footystats.CACHE_DIR / ("validacion_" + "_".join(map(str, ids)) + ".json")
 
 
-def _validacion_guardada(ids: list[int], n: int) -> dict | None:
+def _validacion_guardada(ids: list[int], hist: Historial) -> dict | None:
     try:
         v = json.loads(_ruta_validacion(ids).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if v.get("v") != VERSION_VALIDACION:
         return None  # validación hecha con una versión anterior (menos mercados)
-    return v if 0 <= n - v.get("n_historial", 0) < REVALIDAR_TRAS else None
+    n = v.get("n_historial", 0)
+    if not 0 <= hist.n - n < REVALIDAR_TRAS or n < MIN_PARTIDOS_VALIDAR <= hist.n:
+        return None
+    return v if v.get("firma") == hist.firma(n) else None
 
 
 async def validacion_liga(ids: list[int], hist: Historial, con_extra: bool = False, con_en_vivo: bool = False) -> dict:
@@ -541,14 +557,19 @@ async def validacion_liga(ids: list[int], hist: Historial, con_extra: bool = Fal
     def lista(g):
         return g is not None and (not con_extra or "extra" in g["validacion"]) and (not con_en_vivo or "en_vivo" in g["validacion"])
 
-    g = _validacion_guardada(ids, hist.n)
+    g = _validacion_guardada(ids, hist)
     if lista(g):
         return g["validacion"]
     async with _validacion_lock:  # sklearn en hilo aparte; una validación a la vez
-        g = _validacion_guardada(ids, hist.n)
+        g = _validacion_guardada(ids, hist)
         if lista(g):
             return g["validacion"]
+        # Los mercados opcionales deben medirse con la misma muestra que el resumen.
         val = g["validacion"] if g else None
+        if g and g["n_historial"] < hist.n:
+            # El ajuste del encuentro sigue usando todo el historial previo. Solo la
+            # medición de calidad reutiliza el prefijo que se verificó en la caché.
+            hist = Historial(hist.filas[:g["n_historial"]])
         if val is None:
             if hist.n < MIN_PARTIDOS_VALIDAR:
                 val = {"estado": "no_medida", "motivo": f"Solo hay {hist.n} partidos terminados; se necesitan {MIN_PARTIDOS_VALIDAR} para separar entrenamiento y prueba."}
@@ -561,7 +582,7 @@ async def validacion_liga(ids: list[int], hist: Historial, con_extra: bool = Fal
             parametros = {k: val.get(k, DEFECTO[k]) for k in DEFECTO} if val.get("estado") in ("medida", "insuficiente_para_medir") else dict(DEFECTO)
             val["en_vivo"] = await asyncio.to_thread(_validar_en_vivo, hist, parametros)
         footystats.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        _ruta_validacion(ids).write_text(json.dumps({"v": VERSION_VALIDACION, "n_historial": val["n_historial"], "validacion": val}, ensure_ascii=False), encoding="utf-8")
+        await asyncio.to_thread(artefactos.escribir, _ruta_validacion(ids), {"v": VERSION_VALIDACION, "firma": hist.firma(hist.n), "n_historial": val["n_historial"], "validacion": val})
         return val
 
 
@@ -578,7 +599,7 @@ def _mercados_goles(M: np.ndarray) -> dict:
     top = np.dstack(np.unravel_index(np.argsort(-M, axis=None)[:6], M.shape))[0]
     return {
         "doble_oportunidad": {"1x": _r4(p1 + px), "12": _r4(p1 + p2), "x2": _r4(px + p2)},
-        "empate_no_apuesta": {"local": _r4(p1 / (p1 + px)), "visitante": _r4(p2 / (p2 + px))},
+        "empate_no_apuesta": {"local": _r4(p1 / (p1 + p2)), "visitante": _r4(p2 / (p1 + p2))},
         "goles_totales": [{"linea": L, "mas": P(tot > L), "menos": P(tot < L)} for L in (0.5, 1.5, 2.5, 3.5, 4.5)],
         "goles_equipo": {
             "local": [{"linea": L, "mas": P(i > L)} for L in (0.5, 1.5, 2.5)],
@@ -591,14 +612,14 @@ def _mercados_goles(M: np.ndarray) -> dict:
     }
 
 
-def _bloque_conteo(hist: Historial, previo: np.ndarray, nombre: str, local: int, visita: int, calidad: dict | None) -> dict | None:
+def _bloque_conteo(hist: Historial, previo: np.ndarray, nombre: str, local: int, visita: int, calidad: dict | None, entrenados=None) -> dict | None:
     """
     Total esperado (y por equipo) más probabilidad de superar cada línea. Las líneas son las mismas que se validaron.
     None si no hay datos suficientes (el motivo lo da _pendientes).
     """
     if hist.cobertura[nombre] < COBERTURA_EXTRA:
         return None
-    ajuste = _ajustar_conteo(hist, previo, nombre, VIDA_EXTRA, ALFA_EXTRA)
+    ajuste = entrenados.get(nombre) if entrenados is not None else _ajustar_conteo(hist, previo, nombre, VIDA_EXTRA, ALFA_EXTRA)
     if ajuste is None:
         return None
     modelo, r = ajuste
@@ -644,10 +665,10 @@ def _pendientes(hist: Historial, bloques: dict) -> list[dict]:
     return pend
 
 
-def _bloque_primer_tiempo(hist: Historial, previo: np.ndarray, local: int, visita: int, calidad: dict | None) -> dict | None:
+def _bloque_primer_tiempo(hist: Historial, previo: np.ndarray, local: int, visita: int, calidad: dict | None, entrenados=None) -> dict | None:
     if hist.cobertura["goles_1t"] < COBERTURA_EXTRA:
         return None
-    ajuste = _ajustar_conteo(hist, previo, "goles_1t", VIDA_EXTRA, ALFA_EXTRA)
+    ajuste = entrenados.get("goles_1t") if entrenados is not None else _ajustar_conteo(hist, previo, "goles_1t", VIDA_EXTRA, ALFA_EXTRA)
     if ajuste is None:
         return None
     modelo, _ = ajuste
@@ -688,15 +709,81 @@ def _insuficiente(partido: dict, detalle: list[str], extra: dict | None = None) 
 
 
 def _fecha(t: float) -> str:
-    return time.strftime("%Y-%m-%d", time.gmtime(t))
+    return dia_lima(t)
+
+
+def _historial_previo(datos: list[dict], objetivo: dict) -> Historial:
+    # El corte precede incluso a la cobertura de xG, los mínimos y la selección de parámetros.
+    corte = min(reloj.ahora(), objetivo["t"]) - footystats.MARGEN_PARTIDO_S
+    previos = {
+        p["id"]: dict(p, sid=temporada["season_id"])
+        for temporada in datos for p in temporada["partidos"]
+        if p["id"] != objetivo["id"] and p["t"] < corte and p["s"] == "complete"
+    }
+    return Historial(list(previos.values()))
+
+
+def _forma(hist: Historial, objetivo: dict) -> dict:
+    def resumen(filas, equipo):
+        victorias = empates = derrotas = favor = contra = 0
+        for p in filas:
+            gf, gc = (p["hg"], p["ag"]) if p["h"] == equipo else (p["ag"], p["hg"])
+            favor += int(gf)
+            contra += int(gc)
+            victorias += gf > gc
+            empates += gf == gc
+            derrotas += gf < gc
+        return {"partidos": len(filas), "victorias": victorias, "empates": empates,
+                "derrotas": derrotas, "favor": favor, "contra": contra}
+
+    local, visita = objetivo["h"], objetivo["a"]
+    filas = hist.filas
+    ambos = [p for p in filas if {p["h"], p["a"]} == {local, visita}][-5:]
+    return {
+        "local": resumen([p for p in filas if local in (p["h"], p["a"])][-5:], local),
+        "visitante": resumen([p for p in filas if visita in (p["h"], p["a"])][-5:], visita),
+        "rendimiento_local": resumen([p for p in filas if p["h"] == local][-5:], local),
+        "rendimiento_visitante": resumen([p for p in filas if p["a"] == visita][-5:], visita),
+        "enfrentamientos": [{"fecha": _fecha(p["t"]), "local": p["hn"], "visitante": p["an"],
+                             "goles_local": int(p["hg"]), "goles_visitante": int(p["ag"])}
+                            for p in reversed(ambos)],
+    }
 
 
 async def predecir_partido(season_id: int, match_id: int, detalle: bool = False) -> dict | None:
+    clave = (season_id, match_id, detalle)
+    tarea = _en_curso.get(clave)
+    if tarea is None:
+        async def calcular():
+            try:
+                return await _predecir_partido(season_id, match_id, detalle)
+            finally:
+                _en_curso.pop(clave, None)
+
+        tarea = _en_curso[clave] = asyncio.create_task(calcular())
+        # Si todos los clientes se desconectan, la tarea compartida termina igualmente.
+        tarea.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    return await asyncio.shield(tarea)
+
+
+async def _datos_competicion(ids: list[int], tiene_modelo: bool) -> list[dict]:
+    if not tiene_modelo:
+        return [await footystats.historial_temporada(i) for i in ids]
+    actual = await footystats.historial_temporada(ids[-1])
+    copias = await asyncio.to_thread(
+        lambda: [footystats._leer_cache(i, historico=True) for i in ids[:-1]]
+    )
+    return [c for c in copias if c] + [actual]
+
+
+async def _predecir_partido(season_id: int, match_id: int, detalle: bool = False, *, contexto=None) -> dict | None:
     """
     Predicción para un partido de FootyStats. None si el partido no existe en esa temporada.
     Con detalle=False solo el resumen (1X2, más de 2.5, ambos marcan); con detalle=True todos los mercados.
     """
-    liga = await _liga_de_temporada(season_id)
+    import modelos_liga
+
+    liga = contexto[0] if contexto else await _liga_de_temporada(season_id)
     if not liga:
         return None
     temporadas = liga["temporadas"]
@@ -704,13 +791,19 @@ async def predecir_partido(season_id: int, match_id: int, detalle: bool = False)
     usadas = temporadas[max(0, pos - HISTORIAL_TEMPORADAS + 1) : pos + 1]
     ids = [t["id"] for t in usadas]
 
-    datos = [await footystats.historial_temporada(i) for i in ids]
+    activo = modelos_liga.manifiesto(liga)
+    # El artefacto ya contiene el ajuste previo y solo el calendario actual debe refrescarse.
+    datos = contexto[1] if contexto else await _datos_competicion(ids, bool(activo))
     objetivo = next((p for p in datos[-1]["partidos"] if p["id"] == match_id), None)
-    if objetivo is None:  # puede ser un partido añadido después de la última descarga
+    if objetivo is None:
+        if contexto:
+            return None
         datos[-1] = await footystats.historial_temporada(season_id, forzar=True)
         objetivo = next((p for p in datos[-1]["partidos"] if p["id"] == match_id), None)
         if objetivo is None:
             return None
+    objetivo = {**objetivo, "sid": season_id}
+    cargado = await asyncio.to_thread(modelos_liga.cargar_para, liga, objetivo) if activo else None
 
     partido = {
         "id": objetivo["id"],
@@ -720,8 +813,7 @@ async def predecir_partido(season_id: int, match_id: int, detalle: bool = False)
         "jugado": objetivo["s"] == "complete",
         "liga": f"{liga['pais']} – {liga['nombre']}",
     }
-    todos = [dict(p, sid=d["season_id"]) for d in datos for p in d["partidos"]]
-    hist = Historial(todos)
+    hist = _historial_previo(datos, objetivo)
     previo = hist.antes_de(objetivo["t"])  # solo lo anterior al partido
     desactualizado = any(d.get("desactualizado") for d in datos)
 
@@ -734,32 +826,76 @@ async def predecir_partido(season_id: int, match_id: int, detalle: bool = False)
         n_eq = int(cuenta[hist.equipos[eid]]) if eid in hist.equipos else 0
         if n_eq < MIN_PARTIDOS_EQUIPO:
             faltas.append(f"{nombre} ({rol}) tiene {n_eq} partidos previos terminados en esta competición (mínimo {MIN_PARTIDOS_EQUIPO}); suele pasar con equipos recién ascendidos o que vienen de otra liga.")
-    if faltas:
-        return _insuficiente(partido, faltas)
+    forma = _forma(hist, objetivo)
+    if not cargado:
+        return _insuficiente(partido, faltas or ["No hay un modelo guardado elegible para la fecha y los equipos del encuentro."], {"forma": forma})
 
-    validacion = await validacion_liga(ids, hist, con_extra=detalle)
-    params = {k: validacion.get(k, DEFECTO[k]) for k in DEFECTO} if validacion.get("estado") in ("medida", "insuficiente_para_medir") else dict(DEFECTO)
-    if params["variante"] == "xg" and hist.cobertura_xg < COBERTURA_XG:
-        params["variante"] = "goles"
+    version = cargado[0]["version"] if cargado else None
+    clave_cache = (season_id, match_id, detalle, bool(contexto), desactualizado, version, hist.firma(hist.n),
+                   json.dumps(objetivo, sort_keys=True, separators=(",", ":")))
+    guardado = _predicciones.get(clave_cache)
+    if guardado and monotonic() < guardado[0]:
+        _predicciones.move_to_end(clave_cache)
+        return guardado[1]
+
+    meta = cargado[0]
+    validacion = {"estado": "medida", "partidos_prueba": meta["metricas"][meta["seleccion"]]["partidos"],
+                  "candidatos": meta["metricas"]}
+    params = {"competicion": modelos_liga.id_liga(liga), "version": version, "metodo": meta["seleccion"]}
 
     def calcular():
-        modelo = _ajustar(hist, previo, params["vida_media_dias"], params["alfa"], params["variante"])
-        lh, la = _lambdas(modelo, hist, np.array([hist.equipos[objetivo["h"]]]), np.array([hist.equipos[objetivo["a"]]]))
+        import mercados_liga
+        lh, la, matriz, fuente, conteos = modelos_liga.predecir(cargado, hist, objetivo)
+        versiones = {}
+        fijos = {}
+        sombras = []
+        conteos = conteos.copy()
         mercados = None
         if detalle:
             extra = validacion.get("extra") or {}
-            eq_l, eq_v = hist.equipos[objetivo["h"]], hist.equipos[objetivo["a"]]
-            mercados = _mercados_goles(_matriz(lh, la)[0])
-            mercados["primer_tiempo"] = _bloque_primer_tiempo(hist, previo, eq_l, eq_v, extra.get("goles_1t"))
+            eq_l, eq_v = fuente.equipos[objetivo["h"]], fuente.equipos[objetivo["a"]]
+            mercados = _mercados_goles(matriz[0])
+            for grupo in mercados_liga.LINEAS:
+                vigente = mercados_liga.cargar(liga,grupo,objetivo)
+                sombra = mercados_liga.cargar(liga,grupo,objetivo,"sombra") if contexto else None
+                base = None
+                if vigente:
+                    meta_mercado, paquete = vigente
+                    versiones[grupo] = meta_mercado["version"]
+                    base = mercados_liga.medias(paquete,objetivo)
+                    eq_grupo = SimpleNamespace(equipos=paquete["equipos"],cobertura={grupo:1.0})
+                    h,v = (eq_grupo.equipos[objetivo[k]] for k in ("h","a"))
+                    ajuste = {grupo:paquete["ajuste"]}
+                    if grupo == "goles_1t":
+                        mercados["primer_tiempo"] = _bloque_primer_tiempo(eq_grupo,previo,h,v,None,ajuste)
+                    elif grupo in ("corners","tarjetas","tiros","tiros_puerta"):
+                        mercados[grupo] = _bloque_conteo(eq_grupo,previo,grupo,h,v,
+                            {"lineas":[{"linea":l} for l in mercados_liga.LINEAS[grupo]]},ajuste)
+                if base is None and conteos.get(grupo):
+                    mod,r = conteos[grupo]
+                    a,b = _lambdas(mod,fuente,np.array([eq_l]),np.array([eq_v]))
+                    base = a,b,r
+                if base is not None:
+                    p_base = mercados_liga.probabilidades(grupo,*base)
+                    for clave,prob in p_base.items():
+                        clases = ("local","empate","visitante") if clave=="resultado_1t" else ("no","si")
+                        fijos[clave] = dict(zip(clases,map(float,prob[0])))
+                    if sombra and sombra[0]["estado"] == "sombra":
+                        sombras.append((grupo,versiones.get(grupo,version),sombra[0]["version"],p_base,
+                                        mercados_liga.probabilidades(grupo,*mercados_liga.medias(sombra[1],objetivo))))
+            if "primer_tiempo" not in mercados:
+                mercados["primer_tiempo"] = _bloque_primer_tiempo(fuente, previo, eq_l, eq_v, extra.get("goles_1t"), conteos)
             for nombre in ("corners", "tarjetas", "tiros", "tiros_puerta"):
-                mercados[nombre] = _bloque_conteo(hist, previo, nombre, eq_l, eq_v, extra.get(nombre))
-            mercados["pendientes"] = _pendientes(hist, mercados)
-        return float(lh[0]), float(la[0]), _probabilidades(lh, la)[0], mercados
+                if nombre not in mercados:
+                    mercados[nombre] = _bloque_conteo(fuente, previo, nombre, eq_l, eq_v, extra.get(nombre), conteos)
+            mercados["pendientes"] = _pendientes(fuente, mercados)
+        return lh, la, _probs_de_matriz(matriz)[0], mercados, versiones, fijos, sombras
 
-    lh, la, p, mercados = await asyncio.to_thread(calcular)
+    lh, la, p, mercados, versiones, fijos, sombras = await asyncio.to_thread(calcular)
     respuesta = {
         "estado": "ok",
         "partido": partido,
+        "forma": forma,
         "resultado_1x2": {"local": round(float(p[0]), 4), "empate": round(float(p[1]), 4), "visitante": round(float(p[2]), 4)},
         "mas_2_5": {"si": round(float(p[3]), 4), "no": round(float(1 - p[3]), 4)},
         "ambos_marcan": {"si": round(float(p[4]), 4), "no": round(float(1 - p[4]), 4)},
@@ -771,17 +907,54 @@ async def predecir_partido(season_id: int, match_id: int, detalle: bool = False)
         "historial": {
             "partidos": int(len(previo)),
             "temporadas": [t["etiqueta"] for t in usadas],
-            "desde": _fecha(float(hist.t[previo[0]])),
-            "hasta": _fecha(float(hist.t[previo[-1]])),
-            "partidos_local": int(cuenta[hist.equipos[objetivo["h"]]]),
-            "partidos_visitante": int(cuenta[hist.equipos[objetivo["a"]]]),
+            "desde": _fecha(float(hist.t[previo[0]])) if len(previo) else None,
+            "hasta": _fecha(float(hist.t[previo[-1]])) if len(previo) else None,
+            "partidos_local": forma["local"]["partidos"] if objetivo["h"] not in hist.equipos else int(cuenta[hist.equipos[objetivo["h"]]]),
+            "partidos_visitante": forma["visitante"]["partidos"] if objetivo["a"] not in hist.equipos else int(cuenta[hist.equipos[objetivo["a"]]]),
             "desactualizado": desactualizado,
         },
         "modelo": params,
+        "versiones_mercado": versiones,
+        "mercados_fijos": fijos,
+        "recomendaciones_habilitadas": modelos_liga.diagnostico(meta)["recomendaciones"],
         "calidad": validacion,
     }
     # Antes del inicio, se guarda lo que se mostró para poder abrirlo luego como "Pronóstico previo"
-    await asyncio.to_thread(pronosticos_previos.guardar, match_id, season_id, objetivo["t"], respuesta, detalle)
+    from seguimiento import registrar, registrar_pares_mercado
+    emitida = reloj.ahora()
+    q = objetivo.get("q_prev") or {}
+    cuotas = ({"local":q["1"],"empate":q["x"],"visitante":q["2"]}
+              if objetivo.get("q_t", float("inf")) <= emitida and all(q.get(k) for k in ("1","x","2")) else None)
+    try:
+        await asyncio.to_thread(registrar, objetivo, season_id, emitida, respuesta, cuotas)
+        for grupo,previa,nueva,p_base,p_nueva in sombras:
+            await asyncio.to_thread(registrar_pares_mercado,objetivo,emitida,params["competicion"],
+                                    grupo,previa,nueva,p_base,p_nueva)
+    except (OSError, sqlite3.Error):
+        log.warning("No se pudo conservar la predicción previa de %s", match_id)
+    if (not detalle or contexto) and objetivo["s"] == "incomplete" and emitida < objetivo["t"]:
+        from seguimiento import comparar_sombra
+        candidato = await asyncio.to_thread(modelos_liga.sombra,liga,objetivo)
+        if candidato:
+            try:
+                pron = await asyncio.to_thread(modelos_liga.predecir,candidato,hist,objetivo)
+                p_sombra = _probs_de_matriz(pron[2])[0,:3]
+                generado_sombra = reloj.ahora()
+                await asyncio.to_thread(comparar_sombra,objetivo,generado_sombra,respuesta,candidato[0]["version"],p_sombra)
+                if not respuesta["recomendaciones_habilitadas"]:
+                    frecuencia = cargado[1]["modelos"]["frecuencia"]
+                    referencia = {
+                        "modelo": {**params,"version":"frecuencia:"+version},
+                        "resultado_1x2": dict(zip(("local","empate","visitante"),map(float,frecuencia))),
+                    }
+                    await asyncio.to_thread(comparar_sombra,objetivo,generado_sombra,referencia,candidato[0]["version"],p_sombra)
+            except (ValueError, RuntimeError, ImportError, OSError, sqlite3.Error):
+                log.warning("No se pudo calcular o guardar el candidato en sombra")
+    await asyncio.to_thread(pronosticos_previos.guardar, match_id, season_id, objetivo["t"], respuesta, detalle, emitida)
+    _predicciones[clave_cache] = (monotonic() + TTL_PREDICCIONES, respuesta)
+    _predicciones.move_to_end(clave_cache)
+    if len(_predicciones) > MAX_PREDICCIONES:
+        _predicciones.popitem(last=False)
     return respuesta
 
 
@@ -857,7 +1030,7 @@ def _validar_en_vivo(hist: Historial, params: dict) -> dict:
             "logloss_modelo": round(float(pm_[:, k].mean()), 4),
             "logloss_referencia": round(float(pr_[:, k].mean()), 4),
             "mejora": round(media, 4),
-            "error_estandar": round(error, 4),
+            "error_estandar": round(error, 4) if math.isfinite(error) else None,
             "veredicto": veredicto,
         }
     puntos = [
@@ -899,17 +1072,19 @@ def _etiqueta_en_vivo(v: dict) -> str:
 
 async def _contexto(season_id: int, match_id: int):
     """Liga, temporadas usadas, historial y partido objetivo (mismo criterio que predecir_partido)."""
+    import modelos_liga
+
     liga = await _liga_de_temporada(season_id)
     if not liga:
         return None
     temporadas = liga["temporadas"]
     pos = next(i for i, t in enumerate(temporadas) if t["id"] == season_id)
     ids = [t["id"] for t in temporadas[max(0, pos - HISTORIAL_TEMPORADAS + 1) : pos + 1]]
-    datos = [await footystats.historial_temporada(i) for i in ids]
+    datos = await _datos_competicion(ids, bool(modelos_liga.manifiesto(liga)))
     objetivo = next((p for p in datos[-1]["partidos"] if p["id"] == match_id), None)
     if objetivo is None:
         return None
-    hist = Historial([dict(p, sid=d["season_id"]) for d in datos for p in d["partidos"]])
+    hist = _historial_previo(datos, objetivo)
     return liga, ids, hist, objetivo
 
 
@@ -927,7 +1102,8 @@ async def prediccion_en_vivo(season_id: int, match_id: int, vivo: dict) -> dict 
     if ctx is None:
         return None
     liga, ids, hist, objetivo = ctx
-    validacion = await validacion_liga(ids, hist, con_en_vivo=True)
+    # El perfil se calcula con resultados anteriores y la fuerza viene del artefacto.
+    validacion = {}
     previo = hist.antes_de(objetivo["t"])
     perfil = _perfil(hist, previo)
 
@@ -972,6 +1148,6 @@ async def prediccion_en_vivo(season_id: int, match_id: int, vivo: dict) -> dict 
         "validacion": v_en_vivo,
         "etiqueta": _etiqueta_en_vivo(v_en_vivo),
         # el pronóstico previo se conserva aparte para compararlos
-        "pronostico_previo": (guardado or {}).get("resumen") or previa,
+        "pronostico_previo": (guardado or {}).get("resumen") or (guardado or {}).get("detalle") or previa,
         "pronostico_previo_origen": "guardado antes del inicio" if guardado else "modelo previo recalculado con datos anteriores al inicio",
     }

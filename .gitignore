@@ -1,4 +1,6 @@
 # Logs
+/backend/modelos_locales/
+/.venv/
 logs
 *.log
 npm-debug.log*
@@ -24,6 +26,8 @@ dist-ssr
 *.sw?
 
 .env
+.env.*
+!.env.example
 backend/.env
 alegia-web.zip
 node_modules

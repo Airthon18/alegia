@@ -14,8 +14,7 @@ Combina dos modelos complementarios:
      puerta y fueras de juego. Cada mercado lleva su probabilidad, su cuota justa (1 / probabilidad,
      sin margen de la casa) y un nivel de fiabilidad medido en la validación partido a partido.
 
-Elección validada partido a partido (cada predicción usa solo partidos anteriores): en la temporada
-2025-26, que no se usó para elegir nada, log loss 0.974 frente a 0.987 del modelo anterior.
+La comparación de métodos y las métricas se guardan con cada evaluación temporal.
 
 API pública (compatible con app.py):
     obtener_equipos()
@@ -28,13 +27,26 @@ from __future__ import annotations
 
 import os
 import warnings
-from datetime import date
+from datetime import date, datetime, timezone
+import argparse
+import hashlib
+import json
+import re
+import tempfile
+
+import joblib
+from filelock import FileLock, Timeout
+import sklearn
+
+import artefactos
+from estados_partido import LIMA
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy.stats import nbinom, poisson
 from sklearn.ensemble import HistGradientBoostingClassifier
+from familias_modelo import clasificador, delta_elo, esperado_elo
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import PoissonRegressor
 from sklearn.metrics import accuracy_score, f1_score, log_loss
@@ -50,8 +62,6 @@ warnings.filterwarnings("ignore", category=ConvergenceWarning)
 CSV_PATH = Path(os.environ.get("LALIGA_CSV", Path(__file__).with_name("laliga_es_final.csv")))
 
 # Elo
-ELO_K = 15                  # velocidad de actualización
-ELO_VENTAJA_LOCAL = 50      # puntos de Elo que vale jugar en casa
 ELO_ARRASTRE = 0.80         # fracción del rating que se conserva al cambiar de temporada
 REGRESAR_ELO_SI_NUEVA_TEMPORADA = True  # al predecir en una temporada sin datos aún, aplicar la regresión
 
@@ -116,9 +126,26 @@ LSTM_STEPS = 5
 # ─────────────────────────────────────────────
 #  1. CARGA
 # ─────────────────────────────────────────────
-df = pd.read_csv(CSV_PATH)
+_ENTRENAR = __name__ == "__main__"
+_manifiesto = {} if _ENTRENAR else artefactos.activo()
+_paquete_activo = None
+if _manifiesto:
+    _version = _manifiesto.get("version", "")
+    if not re.fullmatch(r"[a-f0-9]{24}", _version) or _manifiesto.get("formato") != 1:
+        raise RuntimeError("Formato de modelo incompatible")
+    _ruta_activa = artefactos.DIRECTORIO / _version / "modelo.joblib"
+    _paquete_activo = artefactos.cargar_joblib(_ruta_activa,_manifiesto.get("sha256"))
+
+df = _paquete_activo["datos"].copy() if _paquete_activo else pd.read_csv(CSV_PATH)
 df = df.drop(columns=[c for c in df.columns if c.startswith("Unnamed")])
-df["fecha"] = pd.to_datetime(df["fecha"])
+df["fecha"] = pd.to_datetime(df["fecha"], errors="coerce")
+# El CSV registra fechas sin hora. Solo se incluyen d?as ?ntegramente terminados en Per?.
+df = df[df["fecha"] < pd.Timestamp(datetime.now(LIMA).date())].copy()
+df = df[df["goles_local"].ge(0) & df["goles_visitante"].ge(0)]
+if "status" in df:
+    df = df[df["status"].str.lower().isin(("complete", "finished", "ft"))]
+if df.empty:
+    raise ValueError("No hay partidos terminados para LaLiga")
 _orden = ["fecha", "match_id"] if "match_id" in df.columns else ["fecha"]
 df = df.sort_values(_orden, kind="stable").reset_index(drop=True).copy()
 
@@ -132,7 +159,8 @@ df["resultado"] = _res
 df["season"] = np.where(df["fecha"].dt.month >= 7, df["fecha"].dt.year, df["fecha"].dt.year - 1)
 
 _XG = "match_overview_expected_goals"
-if f"{_XG}_local" not in df.columns or f"{_XG}_visitante" not in df.columns:
+_CON_XG = f"{_XG}_local" in df.columns and f"{_XG}_visitante" in df.columns
+if not _CON_XG:
     print("Aviso: el CSV no tiene xG; se usan los goles en su lugar.")
     df[f"{_XG}_local"] = df["goles_local"].astype(float)
     df[f"{_XG}_visitante"] = df["goles_visitante"].astype(float)
@@ -218,10 +246,7 @@ def _calcular_elo(d: pd.DataFrame):
             actual = s
         rh, ra = r.setdefault(h, 1500.0), r.setdefault(a, 1500.0)
         pre_l[i], pre_v[i] = rh, ra
-        esperado = 1 / (1 + 10 ** (-(rh + ELO_VENTAJA_LOCAL - ra) / 400))
-        real = 1.0 if gl > gv else (0.5 if gl == gv else 0.0)
-        margen = abs(gl - gv)
-        delta = ELO_K * (np.log(margen + 1) + 1 if margen else 1.0) * (real - esperado)
+        delta = delta_elo(esperado_elo(rh - ra), gl, gv)
         r[h], r[a] = rh + delta, ra - delta
     return pre_l, pre_v, r
 
@@ -248,11 +273,7 @@ X_all = _vector_features(_elo_l, _elo_v, _H["e_xg_f"], _H["e_xg_a"], _A["e_xg_f"
 
 
 def _make_clf() -> HistGradientBoostingClassifier:
-    # Pocas variables y mucha regularización: con ~1.100 partidos, más variables solo añadían ruido.
-    return HistGradientBoostingClassifier(
-        max_iter=100, learning_rate=0.03, max_depth=2, min_samples_leaf=60,
-        l2_regularization=10.0, early_stopping=False, random_state=42,
-    )
+    return clasificador()
 
 
 def _ajustar_clf(idx: np.ndarray):
@@ -392,39 +413,6 @@ def _rps(y, p) -> float:
 #     Se predicen las últimas temporadas por bloques; cada bloque se predice con modelos
 #     entrenados SOLO con los partidos anteriores (como en la vida real).
 # ─────────────────────────────────────────────
-_temporadas = sorted(_EQUIPOS_TEMPORADA)
-if len(_temporadas) > TEMPORADAS_EVAL:
-    _EVAL_INI = int(df.index[df["season"].isin(_temporadas[-TEMPORADAS_EVAL:])].min())
-else:
-    _EVAL_INI = int(_N * 0.5)
-_EVAL_IDX = np.arange(_EVAL_INI, _N)
-
-print(f"Partidos: {_N} | evaluación partido a partido: {len(_EVAL_IDX)} "
-      f"(desde {df['fecha'].iloc[_EVAL_INI].date()}) | datos hasta {_ULTIMA_FECHA.date()}")
-print("Evaluando (walk-forward)...")
-
-_p_rat_eval, _p_clf_eval, _lam_eval = [], [], []
-for _ini in range(_EVAL_INI, _N, BLOQUE_EVAL):
-    _tr = np.arange(_ini)
-    _pr = np.arange(_ini, min(_ini + BLOQUE_EVAL, _N))
-    _mr = _ajustar_ratings(_tr, _dias[_ini])
-    _lh, _la = _lambdas(_mr, _hi[_pr], _ai[_pr], _promo_l[_pr], _promo_v[_pr])
-    _p_rat_eval.append(_probs_1x2(_goal_probs(_lh, _la)))
-    _lam_eval.append(np.column_stack([_lh, _la]))
-    _mc, _fill = _ajustar_clf(_tr)
-    _p_clf_eval.append(_mc.predict_proba(X_all.iloc[_pr].fillna(_fill)))
-
-p_rat_eval = np.vstack(_p_rat_eval)
-p_clf_eval = np.vstack(_p_clf_eval)
-lam_eval = np.vstack(_lam_eval)
-y_eval = y_all[_EVAL_IDX]
-
-
-# ─────────────────────────────────────────────
-#  7. LSTM MANY-TO-ONE (opcional)
-#     Se entrena con los partidos anteriores a la evaluación y solo entra en la mezcla
-#     si mejora el log loss de la mezcla en la evaluación. Si entra, se reentrena con todo.
-# ─────────────────────────────────────────────
 _LSTM_COLS = [c for c in ["g_f", "g_a", "xg_f", "xg_a", "sot_f", "sot_a", "bc_f", "bc_a", "poss_f", "pts", "home"]
               if c in _long.columns]
 _team_hist = {
@@ -472,7 +460,7 @@ def _entrenar_lstm(idx: np.ndarray):
     ])
     modelo.compile(optimizer="adam", loss="sparse_categorical_crossentropy")
     modelo.fit(Xs, y_all[idx], epochs=60, batch_size=32, verbose=0, validation_split=0.15,
-               callbacks=[EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True)])
+               callbacks=[EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True)], shuffle=False)
     return modelo, esc
 
 
@@ -484,64 +472,6 @@ def _lstm_proba(paquete, secuencias: np.ndarray) -> np.ndarray:
     return p / p.sum(axis=1, keepdims=True)  # la salida float32 de softmax no suma exactamente 1
 
 
-_lstm = None
-_lstm_enabled = False
-_lstm_accuracy = _lstm_f1 = _lstm_logloss = None
-_paq = _entrenar_lstm(np.arange(_EVAL_INI))
-if _paq is not None:
-    _seq_eval = np.stack([_secuencia_partido(df["local"].iat[i], df["visitante"].iat[i], i) for i in _EVAL_IDX])
-    p_lstm_eval = _lstm_proba(_paq, _seq_eval)
-    _lstm_accuracy = float(accuracy_score(y_eval, p_lstm_eval.argmax(1)))
-    _lstm_f1 = float(f1_score(y_eval, p_lstm_eval.argmax(1), average="weighted"))
-    _lstm_logloss = _ll(y_eval, p_lstm_eval)
-    _ll_sin = _ll(y_eval, _mezclar(p_rat_eval, p_clf_eval))
-    _ll_con = _ll(y_eval, _mezclar(p_rat_eval, p_clf_eval, p_lstm_eval))
-    _lstm_enabled = _ll_con < _ll_sin
-    print(f"LSTM {'ACTIVADA' if _lstm_enabled else 'descartada (no mejora la mezcla)'} | "
-          f"LogLoss solo LSTM {_lstm_logloss:.3f} | mezcla sin {_ll_sin:.4f} / con {_ll_con:.4f}")
-    if _lstm_enabled:
-        _lstm = _entrenar_lstm(np.arange(_N))  # reentrenar con todos los partidos para producción
-else:
-    p_lstm_eval = None
-
-
-# ─────────────────────────────────────────────
-#  8. MÉTRICAS DE LA EVALUACIÓN
-# ─────────────────────────────────────────────
-p_eval = _mezclar(p_rat_eval, p_clf_eval, p_lstm_eval if _lstm_enabled else None)
-_pred = p_eval.argmax(1)
-accuracy = float(accuracy_score(y_eval, _pred))
-f1 = float(f1_score(y_eval, _pred, average="weighted"))
-logloss = _ll(y_eval, p_eval)
-rps = _rps(y_eval, p_eval)
-
-# Referencia: frecuencias de todos los partidos anteriores (lo que sabría alguien sin modelo)
-_cum = np.cumsum(np.eye(3)[y_all], axis=0)
-_prior = np.vstack([_cum[i - 1] / i for i in _EVAL_IDX])
-baseline_logloss = _ll(y_eval, _prior)
-baseline_acc = float((y_eval == _prior.argmax(1)).mean())
-
-_gp_eval = _goal_probs(lam_eval[:, 0], lam_eval[:, 1])
-_gl_e, _gv_e = _gl[_EVAL_IDX], _gv[_EVAL_IDX]
-_real_o25 = (_gl_e + _gv_e) > 2.5
-_real_btts = (_gl_e > 0) & (_gv_e > 0)
-mae_goles_total = float(np.abs(_gl_e + _gv_e - lam_eval.sum(1)).mean())
-acc_over25 = float(((_gp_eval["over25"] > 0.5) == _real_o25).mean())
-acc_btts = float(((_gp_eval["btts"] > 0.5) == _real_btts).mean())
-
-print(f"Fuerza de equipo | LogLoss {_ll(y_eval, p_rat_eval):.4f}   Clasificador Elo+xG | LogLoss {_ll(y_eval, p_clf_eval):.4f}")
-print(f"MEZCLA FINAL     | LogLoss {logloss:.4f} | RPS {rps:.4f} | Accuracy {accuracy:.3f} | F1 {f1:.3f}"
-      f"  || Referencia: LogLoss {baseline_logloss:.4f} | Accuracy {baseline_acc:.3f}")
-print(f"Goles            | MAE total {mae_goles_total:.3f} | Over2.5 Acc {acc_over25:.3f} LogLoss "
-      f"{_ll_bin(_real_o25, _gp_eval['over25']):.3f} | BTTS Acc {acc_btts:.3f} LogLoss {_ll_bin(_real_btts, _gp_eval['btts']):.3f}")
-
-
-# ─────────────────────────────────────────────
-#  8b. MERCADOS DE CONTEO (córners, tarjetas, faltas, tiros...) Y FIABILIDAD DE CADA MERCADO
-#      Cada equipo tiene una "tasa" propia de cada estadística (regresión de Poisson con la misma
-#      estructura que los goles). El total del partido se modela con una Binomial Negativa, cuya
-#      dispersión se mide en los datos (así recoge que ciertas estadísticas varían más que un Poisson).
-# ─────────────────────────────────────────────
 def _cargar_conteos() -> dict:
     out = {}
     for k, cfg in MERCADOS_CONTEO.items():
@@ -616,52 +546,6 @@ def _resumen(mejora_por_partido: np.ndarray) -> dict:
 
 
 # Evaluación walk-forward de los mercados de conteo (mismos bloques y mismos partidos que el 1X2)
-_FIAB: dict[str, dict] = {}
-for _k in _CONT:
-    _L, _V = _CONT[_k]
-    _mus, _rs = [], []
-    for _ini in range(_EVAL_INI, _N, BLOQUE_EVAL):
-        _pr = np.arange(_ini, min(_ini + BLOQUE_EVAL, _N))
-        _m, _r_tot, _ = _ajustar_conteo(_k, np.arange(_ini), _dias[_ini])
-        _mh, _ma = _mu_conteo(_m, _hi[_pr], _ai[_pr], _promo_l[_pr], _promo_v[_pr])
-        _mus.append(_mh + _ma)
-        _rs.append(np.full(len(_pr), _r_tot))
-    _mu_e, _r_e = np.concatenate(_mus), np.concatenate(_rs)
-    _tot = _L + _V
-    _filas = []
-    for _linea in MERCADOS_CONTEO[_k]["lineas"]:
-        _ind = _tot > _linea
-        _filas.append(_mejora(_ind[_EVAL_IDX], _p_mas_de(_mu_e, _r_e, _linea),
-                              _base_expansiva(_ind, _EVAL_IDX))[np.isfinite(_tot[_EVAL_IDX])])
-    _FIAB[_k] = _resumen(np.mean(_filas, axis=0))
-
-# Fiabilidad de los mercados de goles (Over/Under y ambos marcan, con la matriz ajustada) y del 1X2
-_M_eval = _ajustar_matriz(_gp_eval["M"], p_eval)
-_T_goles = _I + _J
-_goles_totales = _gl + _gv
-_filas = []
-for _linea in LINEAS_GOLES_TOTAL:
-    _filas.append(_mejora((_goles_totales > _linea)[_EVAL_IDX], (_M_eval * (_T_goles > _linea)).sum(axis=(1, 2)),
-                          _base_expansiva(_goles_totales > _linea, _EVAL_IDX)))
-_ind_btts = (_gl > 0) & (_gv > 0)
-_filas.append(_mejora(_ind_btts[_EVAL_IDX], (_M_eval * ((_I >= 1) & (_J >= 1))).sum(axis=(1, 2)),
-                      _base_expansiva(_ind_btts, _EVAL_IDX)))
-_FIAB["goles"] = _resumen(np.mean(_filas, axis=0))
-_nll = lambda p: -np.log(np.clip(p[np.arange(len(y_eval)), y_eval], 1e-6, 1))  # noqa: E731
-_FIAB["resultado"] = _resumen(_nll(_prior) - _nll(p_eval))
-
-print("Mercados         | fiabilidad (mejora de log loss sobre la frecuencia histórica): " + " · ".join(
-    f"{k} {v['nivel']} ({v['mejora']:+.3f})" for k, v in _FIAB.items()))
-
-
-# ─────────────────────────────────────────────
-#  9. MODELOS FINALES (todos los partidos) Y ESTADO ACTUAL DE CADA EQUIPO
-# ─────────────────────────────────────────────
-_TODO = np.arange(_N)
-_ratings_final = _ajustar_ratings(_TODO, _dias.max())
-_clf_final, _FILL = _ajustar_clf(_TODO)
-_conteo_final = {k: _ajustar_conteo(k, _TODO, _dias.max()) for k in _CONT}
-
 # Forma de xG incluyendo el último partido de cada equipo
 _XG_ACTUAL = {
     t: g[["xg_f", "xg_a"]].ewm(halflife=EWM_VIDA_MEDIA, min_periods=EWM_MIN).mean().iloc[-1].to_dict()
@@ -683,7 +567,7 @@ _ASC_ACTUAL = _ASC.get(_ULTIMA_TEMPORADA, set())
 if (pd.Timestamp(date.today()) - _ULTIMA_FECHA).days > 60:
     print(f"Aviso: los datos terminan el {_ULTIMA_FECHA.date()}. Actualiza el CSV para tener en cuenta "
           "los partidos y ascendidos más recientes.")
-print("Modelos finales listos.")
+
 
 
 def _resolver_equipo(nombre: str) -> str | None:
@@ -859,10 +743,8 @@ def _construir_mercados(local: str, visitante: str, M: np.ndarray, p3: tuple, la
 
     return {
         "destacados": destacados,
-        "nota": "Cuota justa = 1 / probabilidad del modelo, sin el margen de la casa de apuestas. "
-                "Si la cuota real es mayor que la justa, el modelo ve valor; si es menor, no. "
-                "La fiabilidad mide cuánto mejora el modelo a la frecuencia histórica en partidos que no vio al entrenar; "
-                "no es una garantía de acierto.",
+        "nota": "La cuota justa es el inverso de la probabilidad estimada. La fiabilidad compara el modelo con "
+                "la frecuencia histórica de la liga en partidos posteriores al entrenamiento.",
         "validacion_partidos": int(len(_EVAL_IDX)),
         "grupos": grupos,
     }
@@ -912,7 +794,7 @@ def predecir_partidos(local_in, visitante_in, dia_semana="sabado"):
         if _lstm_enabled and _lstm is not None:
             p_lstm = _lstm_proba(_lstm, _secuencia_partido(local, visitante, _N)[None, ...])
 
-        p_visit, p_local, p_draw = (float(v) for v in _mezclar(_probs_1x2(gp), p_clf, p_lstm)[0])
+        p_visit, p_local, p_draw = (float(v) for v in _combinar(_seleccion, _probs_1x2(gp), p_clf, p_lstm)[0])
 
         # Matriz de marcadores coherente con el 1X2 mezclado: de aquí salen marcadores, Over/Under y mercados
         M = _ajustar_matriz(gp["M"], np.array([[p_visit, p_local, p_draw]]))[0]
@@ -942,7 +824,7 @@ def predecir_partidos(local_in, visitante_in, dia_semana="sabado"):
             },
             "marcador_probable": top_marcadores[0]["marcador"],
             "top_marcadores": top_marcadores,
-            "recomendacion": "Mas de 2.5 goles" if p_over25 >= 0.5 else "Menos de 2.5 goles",
+            "recomendacion": "Más de 2,5 goles" if p_over25 >= 0.5 else "Menos de 2,5 goles",
             "over_2_5": round(p_over25, 4),
             "ambos_marcan": round(p_btts, 4),
             "elo_local": round(elo_l),
@@ -956,6 +838,17 @@ def predecir_partidos(local_in, visitante_in, dia_semana="sabado"):
             "logloss_referencia": round(baseline_logloss, 3),
             "partidos_evaluados": int(len(_EVAL_IDX)),
             "datos_hasta": str(_ULTIMA_FECHA.date()),
+            "historial_laliga": {
+                "desde": str(df["fecha"].iloc[0].date()),
+                "temporadas": [f"{s}/{str(s + 1)[-2:]}" for s in _temporadas],
+                "partidos": int(_N),
+                "partidos_local": int(((df["local"] == local) | (df["visitante"] == local)).sum()),
+                "partidos_visitante": int(((df["local"] == visitante) | (df["visitante"] == visitante)).sum()),
+                "entrenamiento_inicial": int(_EVAL_INI),
+                "prueba_desde": str(df["fecha"].iloc[_EVAL_INI].date()),
+                "con_xg": _CON_XG,
+                "desactualizado": (pd.Timestamp(date.today()) - _ULTIMA_FECHA).days > 60,
+            },
             "lstm_integrado": p_lstm is not None,
             "lstm_accuracy": round(_lstm_accuracy, 3) if _lstm_accuracy is not None else None,
             "lstm_f1": round(_lstm_f1, 3) if _lstm_f1 is not None else None,
@@ -967,3 +860,264 @@ def predecir_partidos(local_in, visitante_in, dia_semana="sabado"):
 
         traceback.print_exc()
         return {"error": str(e)}
+
+
+def _elo_1x2(entrenamiento, prueba):
+    # Elo estima el resultado esperado. Se reserva la frecuencia previa de empates.
+    empate = float((y_all[entrenamiento] == 2).mean())
+    esperado = esperado_elo(X_all["elo_diff"].to_numpy()[prueba])
+    local = np.clip(esperado - empate / 2, 0.005, 1 - empate - 0.005)
+    return np.column_stack([1 - empate - local, local, np.full(len(prueba), empate)])
+
+
+def _combinar(nombre, p_rat, p_clf, p_lstm=None):
+    if nombre == "poisson_dc":
+        return p_rat
+    if nombre == "hgb_elo_xg":
+        return p_clf
+    return _mezclar(p_rat, p_clf, p_lstm if nombre == "mezcla_lstm" else None)
+
+
+def _calidad(y, p):
+    real = np.eye(3)[y]
+    calibracion = {}
+    for idx, nombre in enumerate(("visitante", "local", "empate")):
+        grupos = np.minimum((p[:, idx] * 10).astype(int), 9)
+        calibracion[nombre] = [
+            {"intervalo": int(g), "n": int((grupos == g).sum()),
+             "predicho": float(p[grupos == g, idx].mean()), "observado": float(real[grupos == g, idx].mean())}
+            for g in np.unique(grupos)
+        ]
+    return {"log_loss": _ll(y, p), "brier": float(np.square(p - real).sum(axis=1).mean()),
+            "calibracion": calibracion, "partidos": len(y)}
+
+
+def entrenar(usar_lstm, solo_evaluar=False):
+    anterior = artefactos.activo()
+    algoritmo = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    datos = hashlib.sha256(pd.util.hash_pandas_object(df, index=False).to_numpy().tobytes()).hexdigest()
+    version = hashlib.sha256(json.dumps([datos, algoritmo, sklearn.__version__, usar_lstm, solo_evaluar]).encode()).hexdigest()[:24]
+    reporte = artefactos.DIRECTORIO / "entrenamiento.json"
+    if anterior.get("version") == version or (
+        not solo_evaluar and anterior.get("datos_sha256") == datos and anterior.get("evaluado_lstm") == usar_lstm
+    ):
+        print("El modelo activo ya corresponde a estos datos.")
+        return
+    if anterior.get("lstm_integrado") and not usar_lstm:
+        raise RuntimeError("El modelo activo usa LSTM. Repite el entrenamiento con --lstm para compararlo.")
+    destino = artefactos.DIRECTORIO / version
+    if artefactos.leer(destino / "resultado.json"):
+        print("Esta versi?n ya fue evaluada.")
+        return
+
+    artefactos.escribir(reporte, {"estado": "en_curso", "version": version, "partidos": _N})
+    _temporadas = sorted(_EQUIPOS_TEMPORADA)
+    if len(_temporadas) > TEMPORADAS_EVAL:
+        _EVAL_INI = int(df.index[df["season"].isin(_temporadas[-TEMPORADAS_EVAL:])].min())
+    else:
+        _EVAL_INI = int(_N * 0.5)
+    _EVAL_INI = int(np.searchsorted(_dias, _dias[_EVAL_INI]))
+    _EVAL_IDX = np.arange(_EVAL_INI, _N)
+    bloques = [(np.arange(np.searchsorted(_dias, _dias[i])), np.arange(i, min(i+BLOQUE_EVAL, _N)))
+               for i in range(_EVAL_INI, _N, BLOQUE_EVAL)]
+
+    print(f"Partidos: {_N} | evaluación partido a partido: {len(_EVAL_IDX)} "
+          f"(desde {df['fecha'].iloc[_EVAL_INI].date()}) | datos hasta {_ULTIMA_FECHA.date()}")
+    print("Evaluando (walk-forward)...")
+
+    _p_rat_eval, _p_clf_eval, _lam_eval = [], [], []
+    p_poisson, p_elo = [], []
+    for _tr, _pr in bloques:
+        _ini = _pr[0]
+        _mr = _ajustar_ratings(_tr, _dias[_ini])
+        _lh, _la = _lambdas(_mr, _hi[_pr], _ai[_pr], _promo_l[_pr], _promo_v[_pr])
+        _p_rat_eval.append(_probs_1x2(_goal_probs(_lh, _la)))
+        p_poisson.append(_probs_1x2(_goal_probs(_lh, _la, rho=0)))
+        p_elo.append(_elo_1x2(_tr, _pr))
+        _lam_eval.append(np.column_stack([_lh, _la]))
+        _mc, _fill = _ajustar_clf(_tr)
+        _p_clf_eval.append(_mc.predict_proba(X_all.iloc[_pr].fillna(_fill)))
+
+    p_rat_eval = np.vstack(_p_rat_eval)
+    p_clf_eval = np.vstack(_p_clf_eval)
+    lam_eval = np.vstack(_lam_eval)
+    y_eval = y_all[_EVAL_IDX]
+
+
+    # ─────────────────────────────────────────────
+    #  7. LSTM MANY-TO-ONE (opcional)
+    #     Se entrena con los partidos anteriores a la evaluación y solo entra en la mezcla
+    #     si mejora el log loss de la mezcla en la evaluación. Si entra, se reentrena con todo.
+    # ─────────────────────────────────────────────
+
+    _lstm = None
+    _lstm_enabled = False
+    _lstm_accuracy = _lstm_f1 = _lstm_logloss = None
+    _paq = _entrenar_lstm(np.arange(_EVAL_INI)) if usar_lstm else None
+    if usar_lstm and _paq is None:
+        raise RuntimeError("TensorFlow es necesario para evaluar --lstm")
+    if _paq is not None:
+        _seq_eval = np.stack([_secuencia_partido(df["local"].iat[i], df["visitante"].iat[i], i) for i in _EVAL_IDX])
+        p_lstm_eval = _lstm_proba(_paq, _seq_eval)
+        _lstm_accuracy = float(accuracy_score(y_eval, p_lstm_eval.argmax(1)))
+        _lstm_f1 = float(f1_score(y_eval, p_lstm_eval.argmax(1), average="weighted"))
+        _lstm_logloss = _ll(y_eval, p_lstm_eval)
+    else:
+        p_lstm_eval = None
+
+
+    # ─────────────────────────────────────────────
+    #  8. MÉTRICAS DE LA EVALUACIÓN
+    # ─────────────────────────────────────────────
+
+
+    _pad = np.eye(3)[y_all].cumsum(axis=0)
+    _prior = np.vstack([(_pad[i - 1] + 1) / (i + 3) for i in _EVAL_IDX])
+    candidatos = {"frecuencia": _prior, "elo": np.vstack(p_elo), "poisson": np.vstack(p_poisson),
+                  "poisson_dc": p_rat_eval, "hgb_elo_xg": p_clf_eval, "mezcla": _mezclar(p_rat_eval, p_clf_eval)}
+    if p_lstm_eval is not None:
+        candidatos["lstm"] = p_lstm_eval
+        candidatos["mezcla_lstm"] = _mezclar(p_rat_eval, p_clf_eval, p_lstm_eval)
+    mitad = len(y_eval) // 2
+    corte = mitad + int(np.searchsorted(_dias[_EVAL_IDX][mitad:], _dias[_EVAL_IDX][mitad], side="right"))
+    if corte >= len(y_eval) or mitad < 20:
+        raise ValueError("Muestra temporal demasiado corta")
+    y_prueba = y_eval[corte:]
+    metricas = {k: _calidad(y_prueba, p[corte:]) for k, p in candidatos.items()}
+    base = anterior.get("seleccion", "mezcla")
+    if base not in candidatos:
+        raise RuntimeError("No se pudo evaluar el m?todo activo con estas dependencias")
+    elegibles = [k for k in ("mezcla", "poisson_dc", "hgb_elo_xg", "mezcla_lstm") if k in candidatos]
+    propuesto = min(elegibles, key=lambda k: _ll(y_eval[:mitad], candidatos[k][:mitad]))
+    mejora = propuesto != base and all(metricas[propuesto][m] < metricas[base][m] for m in ("log_loss", "brier"))
+    seleccion = propuesto if mejora else base
+    p_eval = candidatos[seleccion]
+    _lstm_enabled = seleccion == "mezcla_lstm"
+    if _lstm_enabled and not solo_evaluar:
+        _lstm = _entrenar_lstm(np.arange(_N))
+    pred = p_eval[corte:].argmax(1)
+    accuracy = float(accuracy_score(y_prueba, pred))
+    f1 = float(f1_score(y_prueba, pred, average="weighted"))
+    logloss = metricas[seleccion]["log_loss"]
+    rps = _rps(y_prueba, p_eval[corte:])
+    baseline_logloss = metricas["frecuencia"]["log_loss"]
+    baseline_acc = float((y_prueba == _prior[corte:].argmax(1)).mean())
+    _gp_eval = _goal_probs(lam_eval[:, 0], lam_eval[:, 1])
+
+    _FIAB: dict[str, dict] = {}
+    for _k in _CONT:
+        _L, _V = _CONT[_k]
+        _mus, _rs = [], []
+        for _tr, _pr in bloques:
+            _ini = _pr[0]
+            _m, _r_tot, _ = _ajustar_conteo(_k, _tr, _dias[_ini])
+            _mh, _ma = _mu_conteo(_m, _hi[_pr], _ai[_pr], _promo_l[_pr], _promo_v[_pr])
+            _mus.append(_mh + _ma)
+            _rs.append(np.full(len(_pr), _r_tot))
+        _mu_e, _r_e = np.concatenate(_mus), np.concatenate(_rs)
+        _tot = _L + _V
+        _filas = []
+        for _linea in MERCADOS_CONTEO[_k]["lineas"]:
+            _ind = _tot > _linea
+            _filas.append(_mejora(_ind[_EVAL_IDX], _p_mas_de(_mu_e, _r_e, _linea),
+                                  _base_expansiva(_ind, _EVAL_IDX))[np.isfinite(_tot[_EVAL_IDX])])
+        if _filas and len(_filas[0]):
+            _FIAB[_k] = _resumen(np.mean(_filas, axis=0))
+
+    # Fiabilidad de los mercados de goles (Over/Under y ambos marcan, con la matriz ajustada) y del 1X2
+    _M_eval = _ajustar_matriz(_gp_eval["M"], p_eval)
+    _T_goles = _I + _J
+    _goles_totales = _gl + _gv
+    _filas = []
+    for _linea in LINEAS_GOLES_TOTAL:
+        _filas.append(_mejora((_goles_totales > _linea)[_EVAL_IDX], (_M_eval * (_T_goles > _linea)).sum(axis=(1, 2)),
+                              _base_expansiva(_goles_totales > _linea, _EVAL_IDX)))
+    _ind_btts = (_gl > 0) & (_gv > 0)
+    _filas.append(_mejora(_ind_btts[_EVAL_IDX], (_M_eval * ((_I >= 1) & (_J >= 1))).sum(axis=(1, 2)),
+                          _base_expansiva(_ind_btts, _EVAL_IDX)))
+    _FIAB["goles"] = _resumen(np.mean(_filas, axis=0))
+    _nll = lambda p: -np.log(np.clip(p[np.arange(len(y_eval)), y_eval], 1e-6, 1))  # noqa: E731
+    _FIAB["resultado"] = _resumen(_nll(_prior) - _nll(p_eval))
+
+    print("Mercados         | fiabilidad (mejora de log loss sobre la frecuencia histórica): " + " · ".join(
+        f"{k} {v['nivel']} ({v['mejora']:+.3f})" for k, v in _FIAB.items()))
+
+
+    # ─────────────────────────────────────────────
+    #  9. MODELOS FINALES (todos los partidos) Y ESTADO ACTUAL DE CADA EQUIPO
+    # ─────────────────────────────────────────────
+    _TODO = np.arange(_N)
+    _ratings_final = _ajustar_ratings(_TODO, _dias.max())
+    _clf_final, _FILL = _ajustar_clf(_TODO)
+    _conteo_final = {k: _ajustar_conteo(k, _TODO, _dias.max()) for k in _FIAB if k in _CONT}
+
+
+
+    modelo = {"formato": 1, "version": version, "seleccion": seleccion, "propuesto": propuesto,
+              "referencia": base, "mejora": mejora, "partidos": _N, "lstm_integrado": _lstm_enabled,
+              "datos_sha256": datos, "evaluado_lstm": usar_lstm,
+              "desde_prueba": str(df["fecha"].iloc[_EVAL_IDX[corte]].date()), "datos_hasta": str(_ULTIMA_FECHA.date()),
+              "generado": datetime.now(timezone.utc).isoformat(), "metricas": metricas}
+    # Si los datos cambiaron y el m?todo candidato no super? al activo, conservar el artefacto.
+    # En la primera ejecuci?n se materializa la mezcla existente aunque ning?n candidato la supere.
+    if solo_evaluar or (anterior and not mejora):
+        estado = "evaluado" if solo_evaluar else "conservado"
+        artefactos.escribir(destino / "resultado.json", {**modelo, "estado": estado})
+        artefactos.escribir(reporte, {"estado": estado, "version_evaluada": version})
+        print(json.dumps({k: {m: v[m] for m in ("log_loss", "brier", "partidos")} for k, v in metricas.items()}))
+        return
+    destino.mkdir(parents=True, exist_ok=True)
+    paquete = {"datos": df, "_seleccion": seleccion, "_ratings_final": _ratings_final, "_clf_final": _clf_final,
+               "_FILL": _FILL, "_conteo_final": _conteo_final, "_FIAB": _FIAB, "_temporadas": _temporadas,
+               "_EVAL_INI": int(_EVAL_IDX[corte]), "_EVAL_IDX": _EVAL_IDX[corte:],
+               "_lstm_enabled": _lstm_enabled, "_lstm_accuracy": _lstm_accuracy, "_lstm_f1": _lstm_f1,
+               "accuracy": accuracy, "f1": f1, "logloss": logloss, "rps": rps,
+               "baseline_logloss": baseline_logloss, "baseline_acc": baseline_acc}
+    if _lstm_enabled:
+        red, escalador = _lstm
+        ruta_red = destino / "lstm.keras"
+        red.save(ruta_red)
+        artefactos.aprobar_generado(ruta_red)
+        modelo["sha256_lstm"] = artefactos.huella(ruta_red)
+        paquete["escalador"] = escalador
+    with tempfile.NamedTemporaryFile(dir=destino, delete=False) as tmp:
+        ruta_tmp = Path(tmp.name)
+    try:
+        joblib.dump(paquete, ruta_tmp, compress=3)
+        ruta_tmp.replace(destino / "modelo.joblib")
+        artefactos.aprobar_generado(destino/"modelo.joblib")
+    finally:
+        ruta_tmp.unlink(missing_ok=True)
+    modelo["sha256"] = artefactos.huella(destino / "modelo.joblib")
+    artefactos.escribir(artefactos.MANIFIESTO, modelo)
+    artefactos.escribir(destino / "resultado.json", {**modelo, "estado": "activo"})
+    artefactos.escribir(reporte, {"estado": "listo", "version": version})
+    print(json.dumps({k: {m: v[m] for m in ("log_loss", "brier", "partidos")} for k, v in metricas.items()}))
+
+if _paquete_activo:
+    globals().update({k: v for k, v in _paquete_activo.items() if k not in ("datos", "escalador")})
+    _lstm = None
+    if _lstm_enabled:
+        from tensorflow.keras.models import load_model
+        ruta_red = _ruta_activa.with_name("lstm.keras")
+        red_verificada = artefactos.bytes_verificados(ruta_red,_manifiesto.get("sha256_lstm"))
+        with tempfile.TemporaryDirectory() as temporal:
+            copia = Path(temporal)/"lstm.keras"
+            copia.write_bytes(red_verificada)
+            _lstm = (load_model(copia,compile=False,safe_mode=True),_paquete_activo["escalador"])
+    del _paquete_activo
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lstm", action="store_true")
+    parser.add_argument("--evaluar", action="store_true", help="Registra las métricas sin cambiar el modelo activo")
+    args = parser.parse_args()
+    try:
+        artefactos.DIRECTORIO.mkdir(parents=True, exist_ok=True)
+        with FileLock(artefactos.DIRECTORIO / "entrenamiento.lock", timeout=0), threadpool_limits(limits=1):
+            entrenar(args.lstm, args.evaluar)
+    except Timeout:
+        parser.exit(1, "Ya hay un entrenamiento en curso.\n")
+    except Exception:
+        artefactos.escribir(artefactos.DIRECTORIO / "entrenamiento.json", {"estado": "error"})
+        raise

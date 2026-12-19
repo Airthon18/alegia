@@ -8,6 +8,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -82,14 +83,11 @@ class CapturaWesternSydney(Base):
 
     def calendario(self, ahora=None):
         async def falso(season_id):
-            return [{"id": 8597530, "home_name": "Western Sydney Wanderers", "away_name": "Adelaide United", "date_unix": int(SYDNEY_INICIO), "status": "incomplete", "game_week": 5}]
+            return {"partidos": [partido(8597530, inicio=SYDNEY_INICIO, comp=A_LEAGUE,
+                                          local="Western Sydney Wanderers", visita="Adelaide United")]}
 
-        original = footystats._descargar_partidos
-        footystats._descargar_partidos = falso
-        try:
+        with patch.object(footystats, "historial_temporada", falso):
             return correr(footystats.proximos_partidos(A_LEAGUE, ahora))
-        finally:
-            footystats._descargar_partidos = original
 
     def test_las_horas_de_la_captura_son_coherentes(self):
         self.assertEqual(int(SYDNEY_INICIO), 1795164000)  # el timestamp original de FootyStats

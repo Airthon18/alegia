@@ -19,6 +19,8 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 import reloj
+import operacion
+import proteccion
 
 log = logging.getLogger("prediliga.api_football")
 
@@ -113,14 +115,26 @@ def _error_de_cuerpo(errores) -> APIFootballError | None:
 
 
 async def _get(endpoint: str, **params) -> tuple[dict, dict]:
+    try:
+        cuerpo, cuota = await _solicitar(endpoint, **params)
+    except APIFootballError as e:
+        operacion.fuente("API-Football", e.tipo)
+        raise
+    operacion.fuente("API-Football", "ok", cuota)
+    return cuerpo, cuota
+
+
+async def _solicitar(endpoint: str, **params) -> tuple[dict, dict]:
     clave = os.environ.get("API_FOOTBALL_KEY", "").strip()
     if not clave:
         raise APIFootballError("sin_configurar", "Falta API_FOOTBALL_KEY en backend/.env")
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_S) as cliente:
+        async with proteccion.proveedor("api-football"), httpx.AsyncClient(timeout=TIMEOUT_S) as cliente:
             antes = reloj.hora_local()
             r = await cliente.get(f"{BASE_URL}/{endpoint}", params=params, headers={"x-apisports-key": clave})
             reloj.registrar(r.headers.get("date"), antes, reloj.hora_local(), "API-Football")
+    except proteccion.Limite:
+        raise APIFootballError("limite","Límite local de consultas alcanzado") from None
     except httpx.HTTPError as e:
         log.warning("API-Football %s: fallo de conexión (%s)", endpoint, type(e).__name__)
         raise APIFootballError("conexion", "No se pudo conectar con API-Football") from None
@@ -135,6 +149,8 @@ async def _get(endpoint: str, **params) -> tuple[dict, dict]:
         cuerpo = r.json()
     except ValueError:
         raise APIFootballError("respuesta", "API-Football devolvió una respuesta no válida") from None
+    if r.status_code >= 400 or not isinstance(cuerpo, dict):
+        raise APIFootballError("respuesta", "API-Football devolvió una respuesta no válida")
     err = _error_de_cuerpo(cuerpo.get("errors"))
     if err:
         raise err

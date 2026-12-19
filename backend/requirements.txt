@@ -8,5 +8,7 @@ numpy
 scipy
 scikit-learn
 threadpoolctl
+joblib
+filelock
 # Opcional: activa el LSTM (si falta, el sistema sigue con ML + Poisson)
 # tensorflow-cpu

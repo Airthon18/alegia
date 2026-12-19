@@ -1,51 +1,15 @@
-# Integración LSTM many-to-one
+# Evaluación de la LSTM de LaLiga
 
-Se agregó una LSTM many-to-one dentro de `backend/model.py`.
+La LSTM utiliza secuencias de los cinco partidos previos de cada equipo. Su salida se puede evaluar por separado y con una ponderación de 20 % en la mezcla de LaLiga. La mezcla habitual usa regresión de Poisson con corrección Dixon-Coles e HistGradientBoosting con Elo y forma de xG.
 
-## Qué hace
-
-- Usa los últimos 5 partidos de cada equipo.
-- Construye una secuencia temporal: local + visitante + diferencia.
-- Entrena una LSTM con TensorFlow al iniciar el backend.
-- Combina la predicción final así:
-  - 40% clasificadores clásicos: HistGradientBoosting + RandomForest
-  - 35% Poisson
-  - 25% LSTM many-to-one
-
-## Cómo verificar que está integrada
-
-Al correr el backend debe aparecer en consola algo parecido a:
-
-```txt
-LSTM many-to-one entrenada | Accuracy: ... | F1: ...
-```
-
-En la respuesta de `/prediccion_debate`, dentro de `datos_matematicos`, deben aparecer estos campos:
-
-```json
-"lstm_integrado": true,
-"lstm_accuracy": 0.xxx,
-"lstm_f1": 0.xxx
-```
-
-Si TensorFlow no está instalado o falla, el backend no se cae. Verás:
-
-```txt
-LSTM desactivada: ...
-```
-
-En ese caso instala dependencias nuevamente:
+Desde `backend`, con el entorno de Python activo:
 
 ```powershell
-cd backend
-.\venv\Scripts\activate
 python -m pip install -r requirements.txt
+python -m pip install tensorflow-cpu
+python model.py --lstm --evaluar
 ```
 
-## Ejecutar backend
+`--evaluar` guarda una comparación con Log Loss, Brier y calibración en `modelos_locales`, sin publicar un artefacto de inferencia. Para entrenar y evaluar el modelo habitual se usa `python model.py`. Una versión candidata solo reemplaza al modelo activo si su método supera al activo en Log Loss y Brier en el bloque de prueba temporal.
 
-```powershell
-cd backend
-.\venv\Scripts\activate
-python -m uvicorn app:app --reload --port 8001
-```
+El servidor se inicia con `python -m uvicorn app:app --port 8001`. Carga el modelo activo cuando recibe la primera predicción de LaLiga. TensorFlow es opcional para servir la mezcla habitual y necesario para servir un modelo que integre la LSTM.
