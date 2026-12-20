@@ -78,3 +78,44 @@ class PaqueteInferencia(unittest.TestCase):
             paquete_inferencia.exportar(modelos, registro, self.paquete)
         with ZipFile(self.paquete) as z:
             self.assertEqual(set(z.namelist()), {"activo.json", self.modelo})
+
+
+class DescargaPrivada(unittest.TestCase):
+    def test_envia_la_clave_solo_al_objeto_privado_del_proyecto(self):
+        origen = "https://abcdefghijklmnopqrst.supabase.co"
+        nombre = "render-free-" + "a" * 16 + ".zip"
+        clave = "eyJ.token.simulado"
+        with patch.dict("os.environ", {"SUPABASE_URL": origen, "SUPABASE_SERVICE_KEY": clave}):
+            with patch.object(paquete_inferencia, "descargar") as descargar:
+                paquete_inferencia.descargar_privado(nombre, Path("zip"))
+                descargar.assert_called_once_with(
+                    f"{origen}/storage/v1/object/authenticated/alegia-modelos/{nombre}",
+                    Path("zip"),
+                    cabeceras={"apikey": clave, "Authorization": f"Bearer {clave}"},
+                )
+
+    def test_rechaza_otro_origen_antes_de_enviar_la_clave(self):
+        for origen in ("https://otro.test", "https://abcdefghijklmnopqrst.supabase.co.otro.test",
+                       "https://abcdefghijklmnopqrst.supabase.co@otro.test"):
+            with self.subTest(origen=origen), patch.dict(
+                "os.environ", {"SUPABASE_URL": origen, "SUPABASE_SERVICE_KEY": "sb_secret_simulada"}
+            ), patch.object(paquete_inferencia, "descargar") as descargar:
+                with self.assertRaisesRegex(ValueError, "Configura SUPABASE_URL"):
+                    paquete_inferencia.descargar_privado("render-free-" + "a" * 16 + ".zip", Path("zip"))
+                descargar.assert_not_called()
+
+    def test_fallo_de_firma_se_distingue_sin_imprimir_el_token(self):
+        from contextlib import nullcontext
+
+        import httpx
+
+        url = "https://ejemplo.test/storage/modelos.zip?token=token-simulado"
+        with patch.object(httpx, "stream", return_value=nullcontext(httpx.Response(400))) as stream:
+            with self.assertRaisesRegex(ValueError, "HTTP 400.*vigencia") as fallo:
+                paquete_inferencia.descargar(url, Path("zip"))
+            self.assertNotIn("token-simulado", str(fallo.exception))
+            self.assertIs(stream.call_args.kwargs["follow_redirects"], False)
+
+    def test_exige_elegir_un_solo_modo_de_descarga(self):
+        with self.assertRaisesRegex(ValueError, "exactamente una"):
+            paquete_inferencia.instalar("https://ejemplo.test/modelos", "a" * 64, objeto="cualquiera")
