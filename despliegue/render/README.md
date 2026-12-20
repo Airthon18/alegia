@@ -1,6 +1,41 @@
 # Actualizar FastAPI en el servicio existente de Render
 
-El frontend continúa en Hostinger con `https://alegia.site`. La compilación entregada usa `https://api.alegia.site`. Render debe servir ese dominio como dominio personalizado del servicio existente. Si ya se usa un origen HTTPS distinto como la URL de Render, confirma ese origen antes de publicar, configúralo en `ALEGIA_HOST_API` y vuelve a compilar con `ALEGIA_API_ORIGEN_PRODUCCION`. La CSP se genera con el mismo origen. [FastAPI en Render](https://render.com/docs/deploy-fastapi) · [TLS en Render](https://render.com/docs/tls)
+## Render Free con descarga privada desde Supabase
+
+El commit \`b38641c\` reintrodujo scripts de arranque sin verificar e impide importar FastAPI por un error de indentación. Usa la revisión corregida para cualquier nuevo build.
+
+El servicio Free instala los modelos durante el build desde el bucket privado `alegia-modelos`. Este modo se autentica con la clave de servicio del mismo Supabase del backend y no requiere renovar enlaces. El instalador valida el origen, rechaza redirecciones y comprueba el SHA-256 del ZIP, su estructura y las huellas de los activos antes de instalar. El entrenamiento y el historial prospectivo siguen en el equipo local. [Descargas privadas en Supabase](https://supabase.com/docs/guides/storage/serving/downloads#private-buckets) · [Render Free](https://render.com/docs/free)
+
+| Ajuste en Render | Valor |
+| --- | --- |
+| Root Directory | Vacío, desde la raíz del repositorio |
+| Runtime | Python |
+| Start Command | `python -B backend/arrancar_render.py` |
+| Health Check Path | `/health` |
+| `PYTHON_VERSION` | Conserva `3.12.16` |
+| `ALEGIA_RENDER_MODO` | `inferencia` |
+| `ALEGIA_HOST_API` | `alegia.onrender.com` |
+| `CORS_ORIGINS` | `https://alegia.site` |
+| `ALEGIA_CICLO_AUTOARRANQUE` | `0` |
+| **Agregar** `ALEGIA_MODELOS_OBJETO` | `render-free-619514843012e568.zip` |
+| **Eliminar** `ALEGIA_MODELOS_URL` | La URL firmada y el nombre de objeto son alternativas exclusivas. |
+| **Verificar** `ALEGIA_MODELOS_SHA256` | `619514843012e568c756e8f2ba975ebd943a2e5762d48cd1b0afe2e2b6ab9f17` |
+| **Conservar** `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` | Origen HTTPS y clave de servicio existentes del proyecto, en la configuración privada de Render. |
+| **Conservar** `FOOTYSTATS_API_KEY` | Clave existente para agenda y ligas. |
+
+Deja `PORT` en manos de Render. Free no requiere `ALEGIA_RENDER_DISCO`. El modo autenticado está disponible en la revisión con este cambio. Las revisiones anteriores siguen utilizando su modo de URL firmada.
+
+**Build Command**
+
+```bash
+python -m pip install -c backend/requirements-verificado.txt -r backend/requirements-render.txt && python -m pip check && python -B backend/paquete_inferencia.py instalar && python -B backend/arrancar_render.py --verificar
+```
+
+Con Auto-Deploy apagado, guarda la configuración con **Save only**. Cuando se autorice el despliegue, elige la revisión publicada que incluya el cambio. Comprueba en los logs las fases de descarga, validación del ZIP y comprobación de manifiestos. El resultado esperado es **39 activos instalados, 39 verificados y 0 rechazados**. Luego comprueba `/health`, `/api/ligas`, la agenda y una predicción con una cuenta autorizada. El backend distingue rechazos por credencial, acceso, objeto, cuota, redirección e integridad sin registrar claves ni URLs.
+
+## Alternativa con disco persistente
+
+La configuración siguiente corresponde al perfil persistente y al dominio personalizado previsto en esa configuración.
 
 ## Configuración del servicio
 
